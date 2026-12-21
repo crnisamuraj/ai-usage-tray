@@ -5,3 +5,4 @@ dist/
 AppDir/
 *.test
 coverage.out
+PLAN.md
