@@ -414,3 +414,108 @@ func TestDaemonBuildMenuItemsAndRefreshAll(t *testing.T) {
 		t.Fatalf("menu check failed: codex=%v claude=%v settings=%v", sawCodexChecked, sawClaude, sawSettings)
 	}
 }
+
+func TestThresholdTrackerTransitions(t *testing.T) {
+	tr := NewThresholdTracker()
+	th := []int{80, 95}
+
+	eval := func(pct float64, reset string) []NotifyMessage {
+		return tr.Evaluate("codex", "Codex", []provider.UsageLimit{
+			{Label: "Session", Used: pct, Total: 100, Unit: "%", ResetDescription: reset},
+		}, th)
+	}
+
+	// Below threshold -> no alert.
+	if msgs := eval(50, "Resets in 2h 0m"); len(msgs) != 0 {
+		t.Fatalf("expected no alert at 50%%, got %+v", msgs)
+	}
+	// Crosses 80% -> 1 normal alert.
+	msgs := eval(82, "Resets in 1h 30m")
+	if len(msgs) != 1 || msgs[0].Critical || !strings.Contains(msgs[0].Summary, "82%") || !strings.Contains(msgs[0].Body, "80%") || !strings.Contains(msgs[0].Body, "Resets in 1h 30m") {
+		t.Fatalf("unexpected 80%% alert: %+v", msgs)
+	}
+	// Stays at 85% -> no duplicate.
+	if msgs := eval(85, "Resets in 1h 25m"); len(msgs) != 0 {
+		t.Fatalf("expected no duplicate alert at 85%%, got %+v", msgs)
+	}
+	// Crosses 95% -> 1 critical alert.
+	msgs = eval(96, "Resets in 1h 0m")
+	if len(msgs) != 1 || !msgs[0].Critical || !strings.Contains(msgs[0].Body, "95%") {
+		t.Fatalf("unexpected 95%% alert: %+v", msgs)
+	}
+	// Reset window drops usage to 5% -> watermark clears without alert.
+	if msgs := eval(5, "Resets in 5h 0m"); len(msgs) != 0 {
+		t.Fatalf("expected no alert on drop to 5%%, got %+v", msgs)
+	}
+	// Direct jump to 98% -> 1 critical alert only.
+	msgs = eval(98, "Resets in 3h 0m")
+	if len(msgs) != 1 || !msgs[0].Critical || !strings.Contains(msgs[0].Body, "95%") {
+		t.Fatalf("expected single critical alert on jump to 98%%, got %+v", msgs)
+	}
+}
+
+func TestDaemonNotificationsToggle(t *testing.T) {
+	var sent []NotifyMessage
+	prov := &stubTrayProvider{
+		id:   "codex",
+		name: "Codex",
+		fn: func(ctx context.Context) (provider.UsageSnapshot, error) {
+			return provider.UsageSnapshot{
+				Timestamp: time.Now(),
+				Limits:    []provider.UsageLimit{{Label: "Session", Used: 85, Total: 100, Unit: "%"}},
+			}, nil
+		},
+	}
+
+	cfg := config.Config{
+		SelectedProvider: "codex",
+		RefreshInterval:  "1m",
+		IconTheme:        config.ThemeDark,
+		Notifications:    true,
+		NotifyThresholds: []int{80, 95},
+		EnabledProviders: []string{"codex"},
+	}
+	d := &daemon{
+		version:    "v0.2.0",
+		logger:     slog.Default(),
+		allProvs:   []provider.Provider{prov},
+		provByID:   map[string]provider.Provider{"codex": prov},
+		tracker:    NewThresholdTracker(),
+		sendNotify: func(msg NotifyMessage) { sent = append(sent, msg) },
+		cfg:        cfg,
+		results:    make(map[string]ProviderResult),
+	}
+
+	d.refreshAll(context.Background())
+	if len(sent) != 1 || sent[0].Critical {
+		t.Fatalf("expected 1 normal notification, got %+v", sent)
+	}
+
+	// Verify menu toggle exists and reflects state.
+	menu := d.buildMenuItems(cfg, d.results)
+	var found bool
+	for _, it := range menu {
+		if it.Key == "settings" {
+			for _, sub := range it.Children {
+				if sub.Key == "settings-notifications" {
+					found = true
+					if sub.ToggleType != "checkmark" || sub.ToggleState != 1 {
+						t.Fatalf("unexpected notifications toggle: %+v", sub)
+					}
+				}
+			}
+		}
+	}
+	if !found {
+		t.Fatal("settings-notifications toggle missing from menu")
+	}
+
+	// Disabled notifications suppress dispatch even for fresh tracker.
+	sent = nil
+	d.tracker = NewThresholdTracker()
+	d.cfg.Notifications = false
+	d.refreshAll(context.Background())
+	if len(sent) != 0 {
+		t.Fatalf("expected notifications suppressed when disabled, got %+v", sent)
+	}
+}

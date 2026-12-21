@@ -9,6 +9,7 @@ A Wayland-first, cross-desktop Linux system tray daemon and CLI that tracks AI c
 - **Resilient tray registration** — listens to `NameOwnerChanged` for `org.kde.StatusNotifierWatcher` and re-registers automatically after autostart races, `plasmashell --replace`, or bar reloads.
 - **Headless CLI modes** (`status`, `status --json`, `status --waybar`) requiring zero D-Bus.
 - **Single-instance lock** via session D-Bus well-known name (`io.github.crnisamuraj.AiUsageTray`).
+- **Desktop threshold notifications** via `org.freedesktop.Notifications` (zero extra dependencies) when usage crosses configurable percentages (default `80%` / `95%`), deduplicated per reset window.
 
 ## Desktop & Wayland Compatibility
 
@@ -69,6 +70,12 @@ ai-usage-tray status --json
 ai-usage-tray status --provider codex --json
 ai-usage-tray status --waybar
 
+# Manage config & autostart
+ai-usage-tray config path
+ai-usage-tray autostart enable
+ai-usage-tray autostart disable
+ai-usage-tray autostart status
+
 # Print version
 ai-usage-tray version
 ```
@@ -100,6 +107,8 @@ selected_provider = "codex"
 refresh_interval = "1m"          # "manual", "1m", "3m", "5m", "15m" (or Go duration)
 icon_theme = "auto"              # "auto", "light", "dark"
 autostart = false
+notifications = true
+notify_thresholds = [80, 95]
 enabled_providers = ["codex", "antigravity", "gemini", "claude"]
 ```
 

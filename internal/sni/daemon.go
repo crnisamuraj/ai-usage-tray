@@ -53,8 +53,10 @@ type daemon struct {
 	conn     *dbus.Conn
 	item     *Item
 	menu     *DBusMenu
-	allProvs []provider.Provider
-	provByID map[string]provider.Provider
+	allProvs   []provider.Provider
+	provByID   map[string]provider.Provider
+	tracker    *ThresholdTracker
+	sendNotify func(NotifyMessage)
 
 	mu           sync.Mutex
 	cfg          config.Config
@@ -111,11 +113,17 @@ func RunTray(ctx context.Context, version string, logger *slog.Logger) error {
 		conn:            conn,
 		allProvs:        allProvs,
 		provByID:        provByID,
+		tracker:         NewThresholdTracker(),
 		cfg:             cfg,
 		portalScheme:    portalScheme,
 		results:         make(map[string]ProviderResult, len(allProvs)),
 		refreshCh:       make(chan struct{}, 1),
 		intervalResetCh: make(chan struct{}, 1),
+	}
+	d.sendNotify = func(msg NotifyMessage) {
+		if _, err := SendNotification(conn, msg); err != nil {
+			logger.Debug("desktop notification failed", "summary", msg.Summary, "err", err)
+		}
 	}
 
 	d.menu = NewDBusMenu(conn)
@@ -245,6 +253,7 @@ func (d *daemon) refreshAll(ctx context.Context) {
 		go func(p provider.Provider) {
 			defer wg.Done()
 			snap, err := p.Refresh(ctx)
+			var notifyMsgs []NotifyMessage
 			d.mu.Lock()
 			if err != nil {
 				prev := d.results[p.ID()]
@@ -264,8 +273,17 @@ func (d *daemon) refreshAll(ctx context.Context) {
 					State:    provider.StateActive,
 					Snapshot: snap,
 				}
+				if d.cfg.Notifications && d.tracker != nil && len(d.cfg.NotifyThresholds) > 0 {
+					notifyMsgs = d.tracker.Evaluate(p.ID(), p.Name(), snap.Limits, d.cfg.NotifyThresholds)
+				}
 			}
+			sendFn := d.sendNotify
 			d.mu.Unlock()
+			if sendFn != nil {
+				for _, msg := range notifyMsgs {
+					sendFn(msg)
+				}
+			}
 			d.render()
 		}(p)
 	}
@@ -485,6 +503,10 @@ func (d *daemon) buildMenuItems(cfg config.Config, results map[string]ProviderRe
 	if cfg.Autostart {
 		autostartState = 1
 	}
+	notifyState := int32(0)
+	if cfg.Notifications {
+		notifyState = 1
+	}
 
 	settingsChildren := []MenuItemSpec{
 		{
@@ -507,6 +529,21 @@ func (d *daemon) buildMenuItems(cfg config.Config, results map[string]ProviderRe
 			Enabled:  true,
 			Visible:  true,
 			Children: themeChildren,
+		},
+		{
+			Key:         "settings-notifications",
+			Label:       "Notifications",
+			Enabled:     true,
+			Visible:     true,
+			ToggleType:  "checkmark",
+			ToggleState: notifyState,
+			OnClick: func() {
+				d.mu.Lock()
+				d.cfg.Notifications = !d.cfg.Notifications
+				d.saveConfigLocked()
+				d.mu.Unlock()
+				d.render()
+			},
 		},
 		{
 			Key:         "settings-autostart",

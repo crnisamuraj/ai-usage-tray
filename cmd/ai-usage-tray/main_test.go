@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/crnisamuraj/ai-usage-tray/internal/config"
 	"github.com/crnisamuraj/ai-usage-tray/internal/provider"
 )
 
@@ -166,5 +169,53 @@ func TestRunCLIFlagsAndExitCodes(t *testing.T) {
 	}
 	if code := run([]string{"status", "--provider", "bogus"}); code != 2 {
 		t.Fatalf("bogus provider exit = %d, want 2", code)
+	}
+}
+
+func TestRunConfigAndAutostartCommands(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	t.Setenv("APPIMAGE", "/opt/ai-usage-tray.AppImage")
+
+	if code := run([]string{"config", "path"}); code != 0 {
+		t.Fatalf("config path exit = %d, want 0", code)
+	}
+	if code := run([]string{"config", "bogus"}); code != 2 {
+		t.Fatalf("config bogus exit = %d, want 2", code)
+	}
+	if code := run([]string{"autostart", "bogus"}); code != 2 {
+		t.Fatalf("autostart bogus exit = %d, want 2", code)
+	}
+	if code := run([]string{"autostart", "status"}); code != 0 {
+		t.Fatalf("autostart status exit = %d, want 0", code)
+	}
+
+	// Enable autostart -> writes .desktop with $APPIMAGE and updates config.toml.
+	if code := run([]string{"autostart", "enable"}); code != 0 {
+		t.Fatalf("autostart enable exit = %d, want 0", code)
+	}
+	desktopPath := filepath.Join(xdg, "autostart", "ai-usage-tray.desktop")
+	data, err := os.ReadFile(desktopPath)
+	if err != nil {
+		t.Fatalf("expected autostart desktop file: %v", err)
+	}
+	if !strings.Contains(string(data), "Exec=/opt/ai-usage-tray.AppImage") {
+		t.Fatalf("unexpected desktop Exec line:\n%s", string(data))
+	}
+	cfg, err := config.Load()
+	if err != nil || !cfg.Autostart {
+		t.Fatalf("expected config.Autostart=true, got %+v (err=%v)", cfg, err)
+	}
+
+	// Disable autostart -> removes .desktop and updates config.toml.
+	if code := run([]string{"autostart", "disable"}); code != 0 {
+		t.Fatalf("autostart disable exit = %d, want 0", code)
+	}
+	if _, err := os.Stat(desktopPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected desktop file removed, got err=%v", err)
+	}
+	cfg, err = config.Load()
+	if err != nil || cfg.Autostart {
+		t.Fatalf("expected config.Autostart=false, got %+v (err=%v)", cfg, err)
 	}
 }

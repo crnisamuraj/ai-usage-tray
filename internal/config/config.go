@@ -31,12 +31,17 @@ const (
 // KnownProviders lists all supported provider IDs in canonical display order.
 var KnownProviders = []string{"codex", "antigravity", "gemini", "claude"}
 
+// DefaultNotifyThresholds lists default usage percentages that trigger desktop alerts.
+var DefaultNotifyThresholds = []int{80, 95}
+
 // Config holds persisted user settings for ai-usage-tray.
 type Config struct {
 	SelectedProvider string   `toml:"selected_provider"`
 	RefreshInterval  string   `toml:"refresh_interval"`
 	IconTheme        string   `toml:"icon_theme"`
 	Autostart        bool     `toml:"autostart"`
+	Notifications    bool     `toml:"notifications"`
+	NotifyThresholds []int    `toml:"notify_thresholds"`
 	EnabledProviders []string `toml:"enabled_providers"`
 }
 
@@ -47,6 +52,8 @@ func DefaultConfig() Config {
 		RefreshInterval:  "1m",
 		IconTheme:        ThemeAuto,
 		Autostart:        false,
+		Notifications:    true,
+		NotifyThresholds: slices.Clone(DefaultNotifyThresholds),
 		EnabledProviders: slices.Clone(KnownProviders),
 	}
 }
@@ -71,6 +78,25 @@ func (c Config) Normalize() Config {
 		}
 	} else {
 		out.RefreshInterval = IntervalManual
+	}
+
+	if out.NotifyThresholds == nil {
+		out.NotifyThresholds = slices.Clone(DefaultNotifyThresholds)
+	} else {
+		seen := make(map[int]struct{}, len(out.NotifyThresholds))
+		filtered := make([]int, 0, len(out.NotifyThresholds))
+		for _, t := range out.NotifyThresholds {
+			if t < 1 || t > 100 {
+				continue
+			}
+			if _, ok := seen[t]; ok {
+				continue
+			}
+			seen[t] = struct{}{}
+			filtered = append(filtered, t)
+		}
+		slices.Sort(filtered)
+		out.NotifyThresholds = filtered
 	}
 
 	if out.EnabledProviders == nil {

@@ -57,6 +57,10 @@ func run(args []string) int {
 		return runTray()
 	case "status":
 		return runStatus(args[1:])
+	case "config":
+		return runConfig(args[1:])
+	case "autostart":
+		return runAutostart(args[1:])
 	case "version", "-v", "--version":
 		fmt.Printf("ai-usage-tray %s\n", version)
 		return 0
@@ -76,13 +80,88 @@ func printUsage() {
 Usage:
   ai-usage-tray [tray]
   ai-usage-tray status [--json | --waybar] [--provider <id>]
+  ai-usage-tray config path
+  ai-usage-tray autostart <enable | disable | status>
   ai-usage-tray version
 
 Subcommands:
-  tray     Start the Wayland/X11 system tray daemon (default)
-  status   Fetch provider usage limits and print to stdout (no D-Bus required)
-  version  Print version information
+  tray       Start the Wayland/X11 system tray daemon (default)
+  status     Fetch provider usage limits and print to stdout (no D-Bus required)
+  config     Manage configuration file (path)
+  autostart  Manage XDG autostart desktop entry (enable, disable, status)
+  version    Print version information
 `)
+}
+
+func runConfig(args []string) int {
+	if len(args) == 1 && args[0] == "path" {
+		p, err := config.ConfigPath()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Println(p)
+		return 0
+	}
+	fmt.Fprintln(os.Stderr, "usage: ai-usage-tray config path")
+	return 2
+}
+
+func runAutostart(args []string) int {
+	if len(args) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: ai-usage-tray autostart <enable | disable | status>")
+		return 2
+	}
+	desktopPath, err := config.AutostartPath()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	switch args[0] {
+	case "enable":
+		if err := config.SetAutostart(true); err != nil {
+			fmt.Fprintf(os.Stderr, "error: enable autostart: %v\n", err)
+			return 1
+		}
+		cfg, err := config.Load()
+		if err == nil {
+			cfg.Autostart = true
+			if saveErr := config.Save(cfg); saveErr != nil {
+				fmt.Fprintf(os.Stderr, "warning: could not update config: %v\n", saveErr)
+			}
+		}
+		execPath, _ := config.ResolveExecPath(os.Getenv, os.Executable)
+		fmt.Printf("Autostart enabled: %s (exec: %s)\n", desktopPath, execPath)
+		return 0
+
+	case "disable":
+		if err := config.SetAutostart(false); err != nil {
+			fmt.Fprintf(os.Stderr, "error: disable autostart: %v\n", err)
+			return 1
+		}
+		cfg, err := config.Load()
+		if err == nil {
+			cfg.Autostart = false
+			if saveErr := config.Save(cfg); saveErr != nil {
+				fmt.Fprintf(os.Stderr, "warning: could not update config: %v\n", saveErr)
+			}
+		}
+		fmt.Printf("Autostart disabled: %s\n", desktopPath)
+		return 0
+
+	case "status":
+		if config.IsAutostartEnabledAt(desktopPath) {
+			fmt.Printf("enabled (%s)\n", desktopPath)
+		} else {
+			fmt.Printf("disabled (%s)\n", desktopPath)
+		}
+		return 0
+
+	default:
+		fmt.Fprintln(os.Stderr, "usage: ai-usage-tray autostart <enable | disable | status>")
+		return 2
+	}
 }
 
 func runTray() int {

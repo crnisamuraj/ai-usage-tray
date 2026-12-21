@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -365,5 +366,78 @@ func TestPortalColorSchemeReadAndWatch(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("WatchColorScheme did not receive SettingChanged signal")
+	}
+}
+
+type fakeNotifyCall struct {
+	appName string
+	summary string
+	body    string
+	urgency byte
+}
+
+type fakeNotifier struct {
+	mu     sync.Mutex
+	nextID uint32
+	calls  []fakeNotifyCall
+}
+
+func (f *fakeNotifier) Notify(appName string, replacesID uint32, appIcon, summary, body string, actions []string, hints map[string]dbus.Variant, timeout int32) (uint32, *dbus.Error) {
+	var urg byte
+	if v, ok := hints["urgency"]; ok {
+		if b, ok := v.Value().(byte); ok {
+			urg = b
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextID++
+	f.calls = append(f.calls, fakeNotifyCall{
+		appName: appName,
+		summary: summary,
+		body:    body,
+		urgency: urg,
+	})
+	return f.nextID, nil
+}
+
+func (f *fakeNotifier) snapshot() []fakeNotifyCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]fakeNotifyCall, len(f.calls))
+	copy(out, f.calls)
+	return out
+}
+
+func TestSendNotificationOverDBus(t *testing.T) {
+	addr := startPrivateDBus(t)
+	srvConn := dialPrivateBus(t, addr)
+	cliConn := dialPrivateBus(t, addr)
+
+	n := &fakeNotifier{}
+	if err := srvConn.Export(n, notifyPath, notifyIf); err != nil {
+		t.Fatalf("export fake notifier: %v", err)
+	}
+	if _, err := srvConn.RequestName(notifyDest, dbus.NameFlagDoNotQueue); err != nil {
+		t.Fatalf("notifier RequestName: %v", err)
+	}
+
+	id1, err := SendNotification(cliConn, NotifyMessage{Summary: "Codex Session at 82%", Body: "Reached 80% usage threshold", Critical: false})
+	if err != nil {
+		t.Fatalf("normal SendNotification failed: %v", err)
+	}
+	id2, err := SendNotification(cliConn, NotifyMessage{Summary: "Codex Session at 96%", Body: "Reached 95% usage threshold", Critical: true})
+	if err != nil {
+		t.Fatalf("critical SendNotification failed: %v", err)
+	}
+	calls := n.snapshot()
+	if id1 != 1 || id2 != 2 || len(calls) != 2 {
+		t.Fatalf("unexpected notification IDs/calls: id1=%d id2=%d calls=%d", id1, id2, len(calls))
+	}
+	if calls[0].appName != "ai-usage-tray" || calls[0].urgency != 1 {
+		t.Fatalf("unexpected normal call: %+v", calls[0])
+	}
+	if calls[1].appName != "ai-usage-tray" || calls[1].urgency != 2 {
+		t.Fatalf("unexpected critical call: %+v", calls[1])
 	}
 }

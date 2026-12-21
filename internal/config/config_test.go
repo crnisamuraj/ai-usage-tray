@@ -28,6 +28,8 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 		RefreshInterval:  "5m",
 		IconTheme:        "light",
 		Autostart:        true,
+		Notifications:    true,
+		NotifyThresholds: []int{75, 90},
 		EnabledProviders: []string{"antigravity", "claude"},
 	}
 	if err := SaveTo(path, in); err != nil {
@@ -47,6 +49,8 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 		RefreshInterval:  "manual",
 		IconTheme:        "dark",
 		Autostart:        false,
+		Notifications:    false,
+		NotifyThresholds: []int{},
 		EnabledProviders: []string{},
 	}
 	if err := SaveTo(path, in2); err != nil {
@@ -59,6 +63,12 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 	if len(got2.EnabledProviders) != 0 {
 		t.Fatalf("expected empty enabled_providers, got %v", got2.EnabledProviders)
 	}
+	if got2.Notifications {
+		t.Fatalf("expected notifications=false, got true")
+	}
+	if len(got2.NotifyThresholds) != 0 {
+		t.Fatalf("expected empty notify_thresholds, got %v", got2.NotifyThresholds)
+	}
 	if d, ok := got2.RefreshDuration(); ok || d != 0 {
 		t.Fatalf("expected manual refresh (0, false), got (%v, %v)", d, ok)
 	}
@@ -69,8 +79,14 @@ func TestNormalizeInvalidValues(t *testing.T) {
 		SelectedProvider: "unknown",
 		RefreshInterval:  "-5s",
 		IconTheme:        "neon",
+		NotifyThresholds: []int{95, 0, 80, 105, 80},
 		EnabledProviders: []string{"gemini", "BOGUS", "gemini", "codex"},
 	}.Normalize()
+
+	wantThresholds := []int{80, 95}
+	if !reflect.DeepEqual(cfg.NotifyThresholds, wantThresholds) {
+		t.Fatalf("NotifyThresholds = %v, want %v", cfg.NotifyThresholds, wantThresholds)
+	}
 
 	if cfg.IconTheme != ThemeAuto {
 		t.Fatalf("IconTheme = %q, want %q", cfg.IconTheme, ThemeAuto)
