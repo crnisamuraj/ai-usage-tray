@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.crnisamuraj.AiUsageTray</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>ai-usage-tray</name>
+  <summary>Wayland-first Linux system tray monitor for AI coding provider usage limits</summary>
+  <description>
+    <p>
+      Tracks usage limits across Codex, Antigravity, Gemini, Claude, GitHub Copilot,
+      and OpenRouter with zero Qt, GTK, or CGO dependencies. Exposes a pure-Go
+      StatusNotifierItem tray icon and DBusMenu along with headless CLI modes.
+    </p>
+  </description>
+  <url type="homepage">https://github.com/crnisamuraj/ai-usage-tray</url>
+  <url type="bugtracker">https://github.com/crnisamuraj/ai-usage-tray/issues</url>
+  <launchable type="desktop-id">ai-usage-tray.desktop</launchable>
+  <categories>
+    <category>Utility</category>
+    <category>Development</category>
+  </categories>
+</component>

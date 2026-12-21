@@ -91,11 +91,11 @@ func TestNormalizeInvalidValues(t *testing.T) {
 	if cfg.IconTheme != ThemeAuto {
 		t.Fatalf("IconTheme = %q, want %q", cfg.IconTheme, ThemeAuto)
 	}
-	if cfg.RefreshInterval != "1m" {
-		t.Fatalf("RefreshInterval = %q, want 1m", cfg.RefreshInterval)
+	if cfg.RefreshInterval != "5m" {
+		t.Fatalf("RefreshInterval = %q, want 5m", cfg.RefreshInterval)
 	}
-	if d, ok := cfg.RefreshDuration(); !ok || d != time.Minute {
-		t.Fatalf("RefreshDuration = (%v, %v), want (1m, true)", d, ok)
+	if d, ok := cfg.RefreshDuration(); !ok || d != 5*time.Minute {
+		t.Fatalf("RefreshDuration = (%v, %v), want (5m, true)", d, ok)
 	}
 	wantEnabled := []string{"gemini", "codex"}
 	if !reflect.DeepEqual(cfg.EnabledProviders, wantEnabled) {

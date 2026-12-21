@@ -441,3 +441,39 @@ func TestSendNotificationOverDBus(t *testing.T) {
 		t.Fatalf("unexpected critical call: %+v", calls[1])
 	}
 }
+
+func TestWatchWakeFromSleepOverDBus(t *testing.T) {
+	addr := startPrivateDBus(t)
+	srvConn := dialPrivateBus(t, addr)
+	cliConn := dialPrivateBus(t, addr)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	woke := make(chan struct{}, 2)
+	if err := WatchWakeFromSleep(ctx, cliConn, 25*time.Millisecond, func() {
+		woke <- struct{}{}
+	}); err != nil {
+		t.Fatalf("WatchWakeFromSleep: %v", err)
+	}
+
+	// PrepareForSleep(true) = going to sleep -> must NOT trigger wake callback.
+	if err := srvConn.Emit(logindPath, logindManagerIf+".PrepareForSleep", true); err != nil {
+		t.Fatalf("emit sleep=true: %v", err)
+	}
+	select {
+	case <-woke:
+		t.Fatal("wake callback must not fire when entering sleep")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// PrepareForSleep(false) = resumed from sleep -> MUST trigger wake callback.
+	if err := srvConn.Emit(logindPath, logindManagerIf+".PrepareForSleep", false); err != nil {
+		t.Fatalf("emit sleep=false: %v", err)
+	}
+	select {
+	case <-woke:
+	case <-time.After(2 * time.Second):
+		t.Fatal("wake callback did not fire after PrepareForSleep(false)")
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ var refreshIntervalPresets = []struct {
 	{"1 minute", "1m"},
 	{"3 minutes", "3m"},
 	{"5 minutes", "5m"},
+	{"10 minutes", "10m"},
 	{"15 minutes", "15m"},
 }
 
@@ -46,25 +48,34 @@ type ProviderResult struct {
 	Err      string
 }
 
+type providerBackoff struct {
+	consecutiveErr int
+	nextAllowed    time.Time
+}
+
 type daemon struct {
-	version  string
-	logger   *slog.Logger
-	cancel   context.CancelFunc
-	conn     *dbus.Conn
-	item     *Item
-	menu     *DBusMenu
+	version    string
+	logger     *slog.Logger
+	cancel     context.CancelFunc
+	conn       *dbus.Conn
+	item       *Item
+	menu       *DBusMenu
 	allProvs   []provider.Provider
 	provByID   map[string]provider.Provider
 	tracker    *ThresholdTracker
 	sendNotify func(NotifyMessage)
+	now        func() time.Time
+	configPath string
 
 	mu           sync.Mutex
 	cfg          config.Config
+	configMtime  time.Time
 	portalScheme uint32
 	results      map[string]ProviderResult
+	backoff      map[string]providerBackoff
 	refreshing   bool
 
-	refreshCh       chan struct{}
+	manualRefreshCh chan struct{}
 	intervalResetCh chan struct{}
 }
 
@@ -84,12 +95,14 @@ func RunTray(ctx context.Context, version string, logger *slog.Logger) error {
 		return err
 	}
 
+	cfgPath, _ := config.ConfigPath()
 	cfg, err := config.Load()
 	if err != nil {
 		logger.Warn("failed to load config, using defaults", "err", err)
 		cfg = config.DefaultConfig()
 	}
 	cfg.Autostart = config.IsAutostartEnabled()
+	cfgMtime := statMtime(cfgPath)
 
 	portalScheme, err := DetectColorScheme(conn)
 	if err != nil {
@@ -114,10 +127,14 @@ func RunTray(ctx context.Context, version string, logger *slog.Logger) error {
 		allProvs:        allProvs,
 		provByID:        provByID,
 		tracker:         NewThresholdTracker(),
+		now:             time.Now,
+		configPath:      cfgPath,
 		cfg:             cfg,
+		configMtime:     cfgMtime,
 		portalScheme:    portalScheme,
 		results:         make(map[string]ProviderResult, len(allProvs)),
-		refreshCh:       make(chan struct{}, 1),
+		backoff:         make(map[string]providerBackoff, len(allProvs)),
+		manualRefreshCh: make(chan struct{}, 1),
 		intervalResetCh: make(chan struct{}, 1),
 	}
 	d.sendNotify = func(msg NotifyMessage) {
@@ -160,6 +177,15 @@ func RunTray(ctx context.Context, version string, logger *slog.Logger) error {
 		return err
 	}
 
+	if sysConn, err := dbus.ConnectSystemBus(); err == nil {
+		defer func() { _ = sysConn.Close() }()
+		if err := WatchWakeFromSleep(runCtx, sysConn, 3*time.Second, d.triggerRefresh); err != nil {
+			logger.Debug("wake-from-sleep watcher disabled", "err", err)
+		}
+	} else {
+		logger.Debug("system D-Bus unavailable; wake-from-sleep refresh disabled", "err", err)
+	}
+
 	logger.Info("ai-usage-tray running", "version", version, "bus_name", d.item.BusName(), "portal_scheme", portalScheme)
 
 	d.triggerRefresh()
@@ -200,16 +226,16 @@ func (d *daemon) loop(ctx context.Context) {
 		case <-d.intervalResetCh:
 			resetTicker()
 		case <-tickCh:
-			d.refreshAll(ctx)
-		case <-d.refreshCh:
-			d.refreshAll(ctx)
+			go d.refreshAll(ctx, false)
+		case <-d.manualRefreshCh:
+			go d.refreshAll(ctx, true)
 		}
 	}
 }
 
 func (d *daemon) triggerRefresh() {
 	select {
-	case d.refreshCh <- struct{}{}:
+	case d.manualRefreshCh <- struct{}{}:
 	default:
 	}
 }
@@ -221,18 +247,38 @@ func (d *daemon) triggerIntervalReset() {
 	}
 }
 
-func (d *daemon) refreshAll(ctx context.Context) {
+func (d *daemon) nowTime() time.Time {
+	if d.now != nil {
+		return d.now()
+	}
+	return time.Now()
+}
+
+func (d *daemon) refreshAll(ctx context.Context, manual bool) {
 	d.mu.Lock()
 	if d.refreshing {
 		d.mu.Unlock()
 		return
 	}
+	if d.reloadConfigIfChangedLocked() {
+		d.triggerIntervalReset()
+	}
+	if manual && d.backoff != nil {
+		clear(d.backoff)
+	}
+	now := d.nowTime()
 	d.refreshing = true
 	toFetch := make([]provider.Provider, 0, len(d.allProvs))
 	for _, p := range d.allProvs {
-		if d.cfg.IsProviderEnabled(p.ID()) {
-			toFetch = append(toFetch, p)
+		if !d.cfg.IsProviderEnabled(p.ID()) {
+			continue
 		}
+		if !manual && d.backoff != nil {
+			if b, ok := d.backoff[p.ID()]; ok && !b.nextAllowed.IsZero() && now.Before(b.nextAllowed) {
+				continue
+			}
+		}
+		toFetch = append(toFetch, p)
 	}
 	d.mu.Unlock()
 
@@ -255,19 +301,31 @@ func (d *daemon) refreshAll(ctx context.Context) {
 			snap, err := p.Refresh(ctx)
 			var notifyMsgs []NotifyMessage
 			d.mu.Lock()
+			if d.backoff == nil {
+				d.backoff = make(map[string]providerBackoff)
+			}
 			if err != nil {
+				errStr := err.Error()
 				prev := d.results[p.ID()]
 				res := ProviderResult{
 					HasData:  prev.HasData,
 					Snapshot: prev.Snapshot,
 					State:    provider.StateError,
-					Err:      err.Error(),
+					Err:      errStr,
 				}
 				if prev.HasData {
 					res.State = provider.StateStale
 				}
 				d.results[p.ID()] = res
+
+				b := d.backoff[p.ID()]
+				b.consecutiveErr++
+				if delay := computeBackoffDelay(errStr, b.consecutiveErr); delay > 0 {
+					b.nextAllowed = d.nowTime().Add(delay)
+				}
+				d.backoff[p.ID()] = b
 			} else {
+				delete(d.backoff, p.ID())
 				d.results[p.ID()] = ProviderResult{
 					HasData:  true,
 					State:    provider.StateActive,
@@ -290,6 +348,72 @@ func (d *daemon) refreshAll(ctx context.Context) {
 	wg.Wait()
 }
 
+func computeBackoffDelay(errMsg string, consecutiveErr int) time.Duration {
+	lower := strings.ToLower(errMsg)
+	isRateLimit := strings.Contains(lower, "429") || strings.Contains(lower, "rate-limit")
+	var steps int
+	if isRateLimit {
+		steps = consecutiveErr
+	} else if consecutiveErr >= 2 {
+		steps = consecutiveErr - 1
+	}
+	if steps <= 0 {
+		return 0
+	}
+	if steps > 3 {
+		steps = 3
+	}
+	return time.Duration(steps) * 10 * time.Minute
+}
+
+func statMtime(path string) time.Time {
+	if path == "" {
+		return time.Time{}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return time.Time{}
+	}
+	return info.ModTime()
+}
+
+func (d *daemon) reloadConfigIfChangedLocked() bool {
+	if d.configPath == "" {
+		return false
+	}
+	mt := statMtime(d.configPath)
+	if mt.IsZero() || mt.Equal(d.configMtime) {
+		return false
+	}
+	loaded, err := config.LoadFrom(d.configPath)
+	if err != nil {
+		d.logger.Warn("failed to hot-reload config", "err", err)
+		return false
+	}
+	intervalChanged := !strings.EqualFold(d.cfg.RefreshInterval, loaded.RefreshInterval)
+	loaded.Autostart = d.cfg.Autostart
+	d.cfg = loaded
+	d.configMtime = mt
+	return intervalChanged
+}
+
+func (d *daemon) saveConfigLocked() {
+	cfgCopy := d.cfg
+	var err error
+	if d.configPath != "" {
+		err = config.SaveTo(d.configPath, cfgCopy)
+	} else {
+		err = config.Save(cfgCopy)
+	}
+	if err != nil {
+		d.logger.Warn("failed to save config", "err", err)
+		return
+	}
+	if d.configPath != "" {
+		d.configMtime = statMtime(d.configPath)
+	}
+}
+
 func (d *daemon) selectedProvider() provider.Provider {
 	d.mu.Lock()
 	sel := d.cfg.SelectedProvider
@@ -298,13 +422,6 @@ func (d *daemon) selectedProvider() provider.Provider {
 		return p
 	}
 	return d.allProvs[0]
-}
-
-func (d *daemon) saveConfigLocked() {
-	cfgCopy := d.cfg
-	if err := config.Save(cfgCopy); err != nil {
-		d.logger.Warn("failed to save config", "err", err)
-	}
 }
 
 func (d *daemon) render() {
@@ -371,9 +488,13 @@ func (d *daemon) buildMenuItems(cfg config.Config, results map[string]ProviderRe
 				Visible: true,
 				OnClick: func() {
 					d.mu.Lock()
+					intervalChanged := d.reloadConfigIfChangedLocked()
 					d.cfg.SelectedProvider = id
 					d.saveConfigLocked()
 					d.mu.Unlock()
+					if intervalChanged {
+						d.triggerIntervalReset()
+					}
 					d.render()
 				},
 			},
@@ -439,6 +560,7 @@ func (d *daemon) buildMenuItems(cfg config.Config, results map[string]ProviderRe
 			ToggleState: checked,
 			OnClick: func() {
 				d.mu.Lock()
+				d.reloadConfigIfChangedLocked()
 				d.cfg.RefreshInterval = val
 				d.saveConfigLocked()
 				d.mu.Unlock()
@@ -465,10 +587,14 @@ func (d *daemon) buildMenuItems(cfg config.Config, results map[string]ProviderRe
 			ToggleState: checked,
 			OnClick: func() {
 				d.mu.Lock()
+				intervalChanged := d.reloadConfigIfChangedLocked()
 				d.cfg.EnabledProviders = toggleString(d.cfg.EnabledProviders, id)
 				d.cfg = d.cfg.Normalize()
 				d.saveConfigLocked()
 				d.mu.Unlock()
+				if intervalChanged {
+					d.triggerIntervalReset()
+				}
 				d.render()
 				d.triggerRefresh()
 			},
@@ -491,9 +617,13 @@ func (d *daemon) buildMenuItems(cfg config.Config, results map[string]ProviderRe
 			ToggleState: checked,
 			OnClick: func() {
 				d.mu.Lock()
+				intervalChanged := d.reloadConfigIfChangedLocked()
 				d.cfg.IconTheme = val
 				d.saveConfigLocked()
 				d.mu.Unlock()
+				if intervalChanged {
+					d.triggerIntervalReset()
+				}
 				d.render()
 			},
 		})
@@ -539,9 +669,13 @@ func (d *daemon) buildMenuItems(cfg config.Config, results map[string]ProviderRe
 			ToggleState: notifyState,
 			OnClick: func() {
 				d.mu.Lock()
+				intervalChanged := d.reloadConfigIfChangedLocked()
 				d.cfg.Notifications = !d.cfg.Notifications
 				d.saveConfigLocked()
 				d.mu.Unlock()
+				if intervalChanged {
+					d.triggerIntervalReset()
+				}
 				d.render()
 			},
 		},
@@ -554,6 +688,7 @@ func (d *daemon) buildMenuItems(cfg config.Config, results map[string]ProviderRe
 			ToggleState: autostartState,
 			OnClick: func() {
 				d.mu.Lock()
+				d.reloadConfigIfChangedLocked()
 				next := !d.cfg.Autostart
 				d.mu.Unlock()
 				if err := config.SetAutostart(next); err != nil {
@@ -561,9 +696,13 @@ func (d *daemon) buildMenuItems(cfg config.Config, results map[string]ProviderRe
 					return
 				}
 				d.mu.Lock()
+				intervalChanged := d.reloadConfigIfChangedLocked()
 				d.cfg.Autostart = next
 				d.saveConfigLocked()
 				d.mu.Unlock()
+				if intervalChanged {
+					d.triggerIntervalReset()
+				}
 				d.render()
 			},
 		},
@@ -583,6 +722,16 @@ func (d *daemon) buildMenuItems(cfg config.Config, results map[string]ProviderRe
 		},
 	}
 
+	var latestUpdate time.Time
+	for _, p := range d.allProvs {
+		if !cfg.IsProviderEnabled(p.ID()) {
+			continue
+		}
+		if res, ok := results[p.ID()]; ok && res.HasData && res.Snapshot.Timestamp.After(latestUpdate) {
+			latestUpdate = res.Snapshot.Timestamp
+		}
+	}
+
 	items = append(items,
 		MenuItemSpec{Key: "sep-actions", IsSeparator: true, Visible: true},
 		MenuItemSpec{
@@ -592,6 +741,16 @@ func (d *daemon) buildMenuItems(cfg config.Config, results map[string]ProviderRe
 			Visible:  true,
 			Children: settingsChildren,
 		},
+	)
+	if !latestUpdate.IsZero() {
+		items = append(items, MenuItemSpec{
+			Key:     "last-updated",
+			Label:   "Updated " + latestUpdate.Local().Format("15:04"),
+			Enabled: false,
+			Visible: true,
+		})
+	}
+	items = append(items,
 		MenuItemSpec{
 			Key:     "refresh-all",
 			Label:   "Refresh All",
@@ -630,6 +789,9 @@ func BuildTooltip(p provider.Provider, res ProviderResult) (title, description s
 		if res.State == provider.StateStale && res.Err != "" {
 			lines = append(lines, "Stale: "+compactReason(res.Err))
 		}
+	}
+	if res.HasData && !res.Snapshot.Timestamp.IsZero() {
+		lines = append(lines, "Updated "+res.Snapshot.Timestamp.Local().Format("15:04"))
 	}
 	return title, strings.Join(lines, "\n")
 }

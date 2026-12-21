@@ -46,6 +46,7 @@ APPDIR="${WORK_DIR}/AppDir"
 mkdir -p \
   "${APPDIR}/usr/bin" \
   "${APPDIR}/usr/share/icons/hicolor/512x512/apps" \
+  "${APPDIR}/usr/share/metainfo" \
   "${OUT_DIR}" \
   "${URUNTIME_CACHE}"
 
@@ -68,9 +69,12 @@ chmod 0755 "${APPDIR}/usr/bin/ai-usage-tray"
 
 ln -sf "usr/bin/ai-usage-tray" "${APPDIR}/AppRun"
 cp "${SCRIPT_DIR}/ai-usage-tray.desktop" "${APPDIR}/ai-usage-tray.desktop"
+printf 'X-AppImage-Version=%s\n' "${VERSION}" >> "${APPDIR}/ai-usage-tray.desktop"
 cp "${SCRIPT_DIR}/ai-usage-tray.png" "${APPDIR}/ai-usage-tray.png"
 ln -sf "ai-usage-tray.png" "${APPDIR}/.DirIcon"
 cp "${SCRIPT_DIR}/ai-usage-tray.png" "${APPDIR}/usr/share/icons/hicolor/512x512/apps/ai-usage-tray.png"
+cp "${SCRIPT_DIR}/io.github.crnisamuraj.AiUsageTray.appdata.xml" \
+  "${APPDIR}/usr/share/metainfo/io.github.crnisamuraj.AiUsageTray.appdata.xml"
 
 URUNTIME_NAME="uruntime-appimage-squashfs-lite-${ARCH}"
 URUNTIME_BIN="${URUNTIME_CACHE}/${URUNTIME_NAME}-${URUNTIME_VERSION}"

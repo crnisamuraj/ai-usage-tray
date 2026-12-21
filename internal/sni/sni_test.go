@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -48,12 +51,13 @@ func TestUnwrapUint32VariantAndResolveTheme(t *testing.T) {
 }
 
 func TestBuildTooltipPlainTextNoHTML(t *testing.T) {
+	ts := time.Date(2026, 12, 21, 14, 35, 0, 0, time.Local)
 	p := provider.NewCodex()
 	res := ProviderResult{
 		HasData: true,
 		State:   provider.StateActive,
 		Snapshot: provider.UsageSnapshot{
-			Timestamp: time.Now(),
+			Timestamp: ts,
 			Limits: []provider.UsageLimit{
 				{Label: "Session", Used: 12, Total: 100, Unit: "%", ResetDescription: "Resets in 3h 41m"},
 				{Label: "Weekly", Used: 28, Total: 100, Unit: "%", ResetDescription: "Resets in 4d 17h"},
@@ -65,7 +69,7 @@ func TestBuildTooltipPlainTextNoHTML(t *testing.T) {
 	if title != "Codex" {
 		t.Fatalf("title = %q, want Codex", title)
 	}
-	want := "Session: 12.0% (Resets in 3h 41m)\nWeekly: 28.0% (Resets in 4d 17h)"
+	want := "Session: 12.0% (Resets in 3h 41m)\nWeekly: 28.0% (Resets in 4d 17h)\nUpdated 14:35"
 	if desc != want {
 		t.Fatalf("desc = %q, want %q", desc, want)
 	}
@@ -342,11 +346,11 @@ func TestDaemonBuildMenuItemsAndRefreshAll(t *testing.T) {
 	// First refresh: test in-flight guard while codex is blocked.
 	done := make(chan struct{})
 	go func() {
-		d.refreshAll(context.Background())
+		d.refreshAll(context.Background(), false)
 		close(done)
 	}()
 	<-entered
-	d.refreshAll(context.Background()) // must return immediately without incrementing calls
+	d.refreshAll(context.Background(), false) // must return immediately without incrementing calls
 	close(release)
 	<-done
 
@@ -368,7 +372,7 @@ func TestDaemonBuildMenuItemsAndRefreshAll(t *testing.T) {
 	release = make(chan struct{})
 	close(release)
 	failCodex.Store(true)
-	d.refreshAll(context.Background())
+	d.refreshAll(context.Background(), false)
 
 	d.mu.Lock()
 	res2 := d.results["codex"]
@@ -486,7 +490,7 @@ func TestDaemonNotificationsToggle(t *testing.T) {
 		results:    make(map[string]ProviderResult),
 	}
 
-	d.refreshAll(context.Background())
+	d.refreshAll(context.Background(), false)
 	if len(sent) != 1 || sent[0].Critical {
 		t.Fatalf("expected 1 normal notification, got %+v", sent)
 	}
@@ -514,8 +518,148 @@ func TestDaemonNotificationsToggle(t *testing.T) {
 	sent = nil
 	d.tracker = NewThresholdTracker()
 	d.cfg.Notifications = false
-	d.refreshAll(context.Background())
+	d.refreshAll(context.Background(), false)
 	if len(sent) != 0 {
 		t.Fatalf("expected notifications suppressed when disabled, got %+v", sent)
+	}
+}
+
+func TestDaemonConfigHotReloadPreservesManualEdits(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	initial := config.DefaultConfig()
+	if err := config.SaveTo(cfgPath, initial); err != nil {
+		t.Fatalf("SaveTo initial: %v", err)
+	}
+
+	d := &daemon{
+		version:     "v0.3.1",
+		logger:      slog.Default(),
+		allProvs:    []provider.Provider{provider.NewCodex()},
+		provByID:    map[string]provider.Provider{"codex": provider.NewCodex()},
+		configPath:  cfgPath,
+		cfg:         initial,
+		configMtime: statMtime(cfgPath),
+		results:     make(map[string]ProviderResult),
+	}
+
+	// Simulate manual edit via "Open Config" with an updated mtime.
+	edited := initial
+	edited.NotifyThresholds = []int{60, 85}
+	edited.RefreshInterval = "10m"
+	if err := config.SaveTo(cfgPath, edited); err != nil {
+		t.Fatalf("SaveTo edited: %v", err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(cfgPath, future, future); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+
+	// Simulate clicking Icon Theme -> Light in the tray menu.
+	menu := d.buildMenuItems(d.cfg, d.results)
+	var clickLight func()
+	for _, it := range menu {
+		if it.Key == "settings" {
+			for _, sub := range it.Children {
+				if sub.Key == "settings-theme" {
+					for _, opt := range sub.Children {
+						if opt.Key == "theme-light" {
+							clickLight = opt.OnClick
+						}
+					}
+				}
+			}
+		}
+	}
+	if clickLight == nil {
+		t.Fatal("theme-light menu item not found")
+	}
+	clickLight()
+
+	reloaded, err := config.LoadFrom(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadFrom reloaded: %v", err)
+	}
+	if reloaded.IconTheme != config.ThemeLight {
+		t.Fatalf("IconTheme = %q, want light", reloaded.IconTheme)
+	}
+	if !reflect.DeepEqual(reloaded.NotifyThresholds, []int{60, 85}) {
+		t.Fatalf("manual NotifyThresholds edit was clobbered: %v", reloaded.NotifyThresholds)
+	}
+	if reloaded.RefreshInterval != "10m" {
+		t.Fatalf("manual RefreshInterval edit was clobbered: %q", reloaded.RefreshInterval)
+	}
+}
+
+func TestDaemonBackoffAndManualBypass(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	var nextErr atomic.Pointer[error]
+	err429 := errors.New("Claude usage API rate-limited (HTTP 429)")
+	errNet := errors.New("connection reset")
+
+	prov := &stubTrayProvider{
+		id:   "codex",
+		name: "Codex",
+		fn: func(ctx context.Context) (provider.UsageSnapshot, error) {
+			if ep := nextErr.Load(); ep != nil {
+				return provider.UsageSnapshot{}, *ep
+			}
+			return provider.UsageSnapshot{
+				Timestamp: now,
+				Limits:    []provider.UsageLimit{{Label: "Weekly", Used: 10, Total: 100, Unit: "%"}},
+			}, nil
+		},
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.EnabledProviders = []string{"codex"}
+	d := &daemon{
+		version:  "v0.3.1",
+		logger:   slog.Default(),
+		allProvs: []provider.Provider{prov},
+		provByID: map[string]provider.Provider{"codex": prov},
+		now:      func() time.Time { return now },
+		cfg:      cfg,
+		results:  make(map[string]ProviderResult),
+		backoff:  make(map[string]providerBackoff),
+	}
+
+	// HTTP 429 immediately backs off scheduled ticks.
+	nextErr.Store(&err429)
+	d.refreshAll(context.Background(), false)
+	if prov.calls.Load() != 1 {
+		t.Fatalf("calls = %d, want 1", prov.calls.Load())
+	}
+	d.refreshAll(context.Background(), false)
+	if prov.calls.Load() != 1 {
+		t.Fatalf("scheduled tick should have backed off after 429, calls = %d", prov.calls.Load())
+	}
+
+	// Manual refresh clears backoff and runs immediately.
+	nextErr.Store(nil)
+	d.refreshAll(context.Background(), true)
+	if prov.calls.Load() != 2 {
+		t.Fatalf("manual refresh should bypass backoff, calls = %d", prov.calls.Load())
+	}
+
+	// Verify "Updated HH:MM" appears in menu items.
+	menu := d.buildMenuItems(cfg, d.results)
+	var sawUpdated bool
+	wantLabel := "Updated " + now.Local().Format("15:04")
+	for _, it := range menu {
+		if it.Key == "last-updated" && it.Label == wantLabel && !it.Enabled {
+			sawUpdated = true
+		}
+	}
+	if !sawUpdated {
+		t.Fatalf("expected disabled menu item %q in menu", wantLabel)
+	}
+
+	// Non-429 error retries once, then backs off on the 2nd consecutive error.
+	nextErr.Store(&errNet)
+	d.refreshAll(context.Background(), false) // 1st err -> no backoff yet
+	d.refreshAll(context.Background(), false) // 2nd err -> backoff active
+	d.refreshAll(context.Background(), false) // skipped!
+	if prov.calls.Load() != 4 {
+		t.Fatalf("expected 4 total calls (2 before + 2 consecutive errors, 3rd skipped), got %d", prov.calls.Load())
 	}
 }

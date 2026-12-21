@@ -39,9 +39,14 @@ jobs:
           ldd ./ai-usage-tray 2>&1 || true
           ldd ./ai-usage-tray 2>&1 | grep -qiE "not a dynamic executable|statically linked"
 
-      - name: AppImage build, updateinfo, and extract-and-run smoke test
+      - name: AppImage build, updateinfo, metadata, and extract-and-run smoke test
         run: |
           VERSION=ci ARCH=x86_64 BIN_PATH=./ai-usage-tray OUT_DIR=dist ./packaging/appimage/build.sh
           ./dist/ai-usage-tray-ci-x86_64.AppImage --appimage-updateinfo | grep -qF "gh-releases-zsync|crnisamuraj|ai-usage-tray|latest|ai-usage-tray-*-x86_64.AppImage.zsync"
           test -s ./dist/ai-usage-tray-ci-x86_64.AppImage.zsync
           ./dist/ai-usage-tray-ci-x86_64.AppImage --appimage-extract-and-run version
+          EXTRACT_DIR="$(mktemp -d)"
+          (cd "${EXTRACT_DIR}" && "${GITHUB_WORKSPACE}/dist/ai-usage-tray-ci-x86_64.AppImage" --appimage-extract >/dev/null)
+          grep -qFx "X-AppImage-Version=ci" "${EXTRACT_DIR}/squashfs-root/ai-usage-tray.desktop"
+          test -s "${EXTRACT_DIR}/squashfs-root/usr/share/metainfo/io.github.crnisamuraj.AiUsageTray.appdata.xml"
+          rm -rf "${EXTRACT_DIR}"

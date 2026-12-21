@@ -49,7 +49,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		SelectedProvider: "codex",
-		RefreshInterval:  "1m",
+		RefreshInterval:  "5m",
 		IconTheme:        ThemeAuto,
 		Autostart:        false,
 		Notifications:    true,
@@ -71,10 +71,10 @@ func (c Config) Normalize() Config {
 
 	out.RefreshInterval = strings.TrimSpace(out.RefreshInterval)
 	if out.RefreshInterval == "" {
-		out.RefreshInterval = "1m"
+		out.RefreshInterval = "5m"
 	} else if !strings.EqualFold(out.RefreshInterval, IntervalManual) {
 		if d, err := time.ParseDuration(out.RefreshInterval); err != nil || d <= 0 {
-			out.RefreshInterval = "1m"
+			out.RefreshInterval = "5m"
 		}
 	} else {
 		out.RefreshInterval = IntervalManual
@@ -140,7 +140,7 @@ func (c Config) RefreshDuration() (time.Duration, bool) {
 	}
 	d, err := time.ParseDuration(v)
 	if err != nil || d <= 0 {
-		return time.Minute, true
+		return 5 * time.Minute, true
 	}
 	return d, true
 }

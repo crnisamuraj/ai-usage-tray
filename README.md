@@ -6,7 +6,7 @@ A Wayland-first, cross-desktop Linux system tray daemon and CLI that tracks AI c
 
 - **Single static binary (`CGO_ENABLED=0`)** speaking `org.kde.StatusNotifierItem` and `com.canonical.dbusmenu` directly over D-Bus (`github.com/godbus/dbus/v5`).
 - **Crisp HiDPI tray icons** rendered in pure Go at `22`, `32`, `48`, and `64` px (big-endian ARGB32 pill bars) with automatic light/dark panel detection via `org.freedesktop.portal.Settings`.
-- **Resilient tray registration** — listens to `NameOwnerChanged` for `org.kde.StatusNotifierWatcher` and re-registers automatically after autostart races, `plasmashell --replace`, or bar reloads.
+- **Resilient daily-driver daemon** — listens to `NameOwnerChanged` for `org.kde.StatusNotifierWatcher`, refreshes after wake-from-sleep (`org.freedesktop.login1`), hot-reloads `config.toml` without clobbering manual edits, and applies per-provider backoff on HTTP `429` or repeated errors.
 - **Headless CLI modes** (`status`, `status --json`, `status --waybar`) requiring zero D-Bus.
 - **Single-instance lock** via session D-Bus well-known name (`io.github.crnisamuraj.AiUsageTray`).
 - **Desktop threshold notifications** via `org.freedesktop.Notifications` (zero extra dependencies) when usage crosses configurable percentages (default `80%` / `95%`), deduplicated per reset window.
@@ -104,7 +104,7 @@ Stored at `$XDG_CONFIG_HOME/ai-usage-tray/config.toml` (typically `~/.config/ai-
 
 ```toml
 selected_provider = "codex"
-refresh_interval = "1m"          # "manual", "1m", "3m", "5m", "15m" (or Go duration)
+refresh_interval = "5m"          # "manual", "1m", "3m", "5m", "10m", "15m" (or Go duration)
 icon_theme = "auto"              # "auto", "light", "dark"
 autostart = false
 notifications = true
