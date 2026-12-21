@@ -57,7 +57,7 @@ func NewGemini() *Gemini {
 }
 
 func (g *Gemini) ID() string   { return "gemini" }
-func (g *Gemini) Name() string { return "Gemini" }
+func (g *Gemini) Name() string { return "Gemini CLI (Enterprise)" }
 
 type geminiCreds struct {
 	AccessToken  string
@@ -82,7 +82,7 @@ func (g *Gemini) Refresh(ctx context.Context) (UsageSnapshot, error) {
 			}
 			creds.AccessToken = refreshed
 		} else {
-			return UsageSnapshot{}, errors.New("Gemini OAuth token expired; re-authenticate with Gemini CLI or use Antigravity")
+			return UsageSnapshot{}, errors.New("OAuth token expired — re-login in Gemini CLI or use Antigravity")
 		}
 	}
 
@@ -307,10 +307,10 @@ func (g *Gemini) fetchQuota(ctx context.Context, accessToken, projectID string, 
 	}
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		return UsageSnapshot{}, errors.New("Gemini OAuth token rejected (HTTP 401); re-authenticate with Gemini CLI or use Antigravity")
+		return UsageSnapshot{}, errors.New("OAuth token rejected (HTTP 401) — use Antigravity or re-login")
 	}
 	if resp.StatusCode == http.StatusForbidden && consumerTierUnsupported {
-		return UsageSnapshot{}, errors.New("Consumer Gemini CLI OAuth is no longer supported by Google; use the Antigravity (agy) provider instead")
+		return UsageSnapshot{}, errors.New("Consumer Gemini CLI sunset — use Antigravity (agy) instead")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return UsageSnapshot{}, fmt.Errorf("Gemini quota API returned HTTP %d", resp.StatusCode)

@@ -109,16 +109,16 @@ icon_theme = "auto"              # "auto", "light", "dark"
 autostart = false
 notifications = true
 notify_thresholds = [80, 95]
-enabled_providers = ["codex", "antigravity", "gemini", "claude", "copilot", "cursor"]
-# Optional API-key / admin-key providers (enable in Settings → Providers or here):
-# "openrouter", "deepseek", "zai", "anthropic-api", "openai-api"
+enabled_providers = ["codex", "antigravity", "claude", "copilot", "cursor"]
+# Optional / opt-in providers (enable in Settings → Providers or here):
+# "gemini", "openrouter", "deepseek", "zai", "anthropic-api", "openai-api"
 ```
 
 ## Providers & Auth Notes
 
 - **Codex** (`codex app-server`): Uses your installed `codex` CLI (`-s read-only -a never`).
 - **Antigravity** (`agy usage --json`): Uses your installed `agy` CLI.
-- **Gemini** (`~/.gemini/oauth_creds.json`): Reads the existing access token without embedding Google's OAuth client secret. To enable automatic token refresh when expired, optionally set `AI_USAGE_TRAY_GEMINI_CLIENT_ID` and `AI_USAGE_TRAY_GEMINI_CLIENT_SECRET`; otherwise re-authenticate with the Gemini CLI or use the Antigravity (`agy`) provider.
+- **Gemini CLI (Enterprise)** (`gemini`, opt-in): Consumer Gemini CLI was replaced by Antigravity CLI (`agy`) on June 18, 2026, so this provider is disabled by default and kept opt-in for organization-managed Gemini Code Assist Standard/Enterprise licenses. Reads `~/.gemini/oauth_creds.json` without embedding Google's OAuth client secret. To enable automatic token refresh when expired, optionally set `AI_USAGE_TRAY_GEMINI_CLIENT_ID` and `AI_USAGE_TRAY_GEMINI_CLIENT_SECRET`; otherwise re-authenticate with Gemini CLI or use **Antigravity** (`agy`).
 - **Claude** (`claude`): Queries Anthropic's OAuth usage API (`~/.claude/.credentials.json` → `GET /api/oauth/usage`) first for instant, zero-PTY results when a valid token is available; falls back cleanly to `claude auth status --json` and PTY `/status` scraping in a dedicated workdir (`~/.local/share/ai-usage-tray/claude-workdir`). Guards against Claude Code's `agents` view so stray background sessions are never spawned.
 - **Copilot** (`copilot`): Queries `GET https://api.github.com/copilot_internal/user` for monthly quota snapshots (`Premium`, `Chat`, `Completions`), automatically skipping unmetered or unlimited buckets. Token lookup order: `AI_USAGE_TRAY_COPILOT_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, `~/.config/github-copilot/{apps,hosts}.json`, then `gh auth token`.
 - **Cursor** (`cursor`): Queries `GET https://cursor.com/api/usage-summary` for plan, on-demand, or API pool usage percentages. Token lookup order: `AI_USAGE_TRAY_CURSOR_SESSION_TOKEN`, `CURSOR_SESSION_TOKEN`, `~/.config/ai-usage-tray/cursor.key`, then read-only `sqlite3` CLI lookup of `cursorAuth/accessToken` in `~/.config/Cursor/User/globalStorage/state.vscdb` (no CGO). Accepts either `<user_id>::<jwt>` / `WorkosCursorSessionToken=...` or a raw Cursor access JWT with a `sub` claim.

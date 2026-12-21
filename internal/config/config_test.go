@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -270,6 +271,12 @@ func TestKnownAndDefaultEnabledProviders(t *testing.T) {
 		if !isKnownProvider(id) {
 			t.Fatalf("default enabled provider %q is not in KnownProviders", id)
 		}
+	}
+	if slices.Contains(DefaultEnabledProviders, "gemini") {
+		t.Fatalf("legacy gemini provider should be opt-in, not in DefaultEnabledProviders: %v", DefaultEnabledProviders)
+	}
+	if !isKnownProvider("gemini") {
+		t.Fatalf("gemini should remain in KnownProviders for Enterprise/Standard opt-in")
 	}
 	cfg := Config{EnabledProviders: append([]string(nil), KnownProviders...)}.Normalize()
 	if !reflect.DeepEqual(cfg.EnabledProviders, KnownProviders) {

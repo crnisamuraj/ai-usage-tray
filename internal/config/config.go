@@ -48,7 +48,6 @@ var KnownProviders = []string{
 var DefaultEnabledProviders = []string{
 	"codex",
 	"antigravity",
-	"gemini",
 	"claude",
 	"copilot",
 	"cursor",

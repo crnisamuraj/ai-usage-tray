@@ -242,15 +242,15 @@ func TestRunStatusModes(t *testing.T) {
 			Limits:    []provider.UsageLimit{{Label: "Weekly", Used: 40, Total: 100, Unit: "%", ResetDescription: "Resets in 2d 0h"}},
 		},
 	}
-	gemini := stubProvider{id: "gemini", name: "Gemini", err: errors.New("expired")}
+	claude := stubProvider{id: "claude", name: "Claude", err: errors.New("expired")}
 
-	allProvidersFn = func() []provider.Provider { return []provider.Provider{codex, gemini} }
+	allProvidersFn = func() []provider.Provider { return []provider.Provider{codex, claude} }
 	providerByIDFn = func(id string) (provider.Provider, bool) {
 		switch id {
 		case "codex":
 			return codex, true
-		case "gemini":
-			return gemini, true
+		case "claude":
+			return claude, true
 		default:
 			return nil, false
 		}
@@ -261,7 +261,7 @@ func TestRunStatusModes(t *testing.T) {
 	if code := run([]string{"status"}); code != 0 {
 		t.Fatalf("status text exit = %d, want 0", code)
 	}
-	if !strings.Contains(buf.String(), "Codex [active]") || !strings.Contains(buf.String(), "Gemini [error]") {
+	if !strings.Contains(buf.String(), "Codex [active]") || !strings.Contains(buf.String(), "Claude [error]") {
 		t.Fatalf("unexpected status text:\n%s", buf.String())
 	}
 

@@ -114,6 +114,9 @@ func TestGeminiRefreshUnsupportedClient403(t *testing.T) {
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "antigravity") {
 		t.Fatalf("expected Antigravity guidance error on 403+UNSUPPORTED_CLIENT, got: %v", err)
 	}
+	if len(err.Error()) > 72 {
+		t.Fatalf("403 error message exceeds 72 chars (%d): %q", len(err.Error()), err.Error())
+	}
 }
 
 func TestGeminiRefreshExpiredWithoutEnvVars(t *testing.T) {
@@ -132,6 +135,9 @@ func TestGeminiRefreshExpiredWithoutEnvVars(t *testing.T) {
 	_, err := g.Refresh(context.Background())
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "expired") {
 		t.Fatalf("expected expired token error without env vars, got: %v", err)
+	}
+	if len(err.Error()) > 72 {
+		t.Fatalf("expired error message exceeds 72 chars (%d): %q", len(err.Error()), err.Error())
 	}
 }
 
@@ -180,8 +186,8 @@ func TestGeminiRefreshHappyPathAndTokenRefresh(t *testing.T) {
 			getenv:            func(string) string { return "" },
 			now:               func() time.Time { return now },
 		}
-		if g.Name() != "Gemini" {
-			t.Fatalf("Name() = %q, want Gemini", g.Name())
+		if g.Name() != "Gemini CLI (Enterprise)" {
+			t.Fatalf("Name() = %q, want Gemini CLI (Enterprise)", g.Name())
 		}
 		snap, err := g.Refresh(context.Background())
 		if err != nil {
@@ -218,6 +224,9 @@ func TestGeminiRefreshHappyPathAndTokenRefresh(t *testing.T) {
 		_, err := g.Refresh(context.Background())
 		if err == nil || !strings.Contains(err.Error(), "401") {
 			t.Fatalf("expected 401 error, got: %v", err)
+		}
+		if len(err.Error()) > 72 {
+			t.Fatalf("401 error message exceeds 72 chars (%d): %q", len(err.Error()), err.Error())
 		}
 	})
 
