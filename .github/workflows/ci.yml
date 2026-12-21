@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run tests with race detector
+        run: go test -race -count=1 ./...
+
+      - name: Build static binary (CGO_ENABLED=0)
+        run: CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ./ai-usage-tray ./cmd/ai-usage-tray
+
+      - name: Verify static linkage
+        run: |
+          ldd ./ai-usage-tray 2>&1 || true
+          ldd ./ai-usage-tray 2>&1 | grep -qiE "not a dynamic executable|statically linked"

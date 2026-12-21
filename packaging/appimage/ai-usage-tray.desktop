@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ai-usage-tray
+Comment=AI coding provider usage limits system tray monitor
+Exec=ai-usage-tray
+Icon=ai-usage-tray
+Terminal=false
+Categories=Utility;Development;
+StartupNotify=false
