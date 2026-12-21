@@ -1,6 +1,8 @@
 package provider
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -62,5 +64,87 @@ func TestByIDAndAll(t *testing.T) {
 	}
 	if _, ok := ByID("nonexistent"); ok {
 		t.Fatalf("expected unknown provider to return ok=false")
+	}
+}
+
+func TestProviderStateString(t *testing.T) {
+	tests := []struct {
+		state ProviderState
+		want  string
+	}{
+		{StateActive, "active"},
+		{StateError, "error"},
+		{StateStale, "stale"},
+		{StateDisabled, "disabled"},
+		{ProviderState(99), "unknown"},
+	}
+	for _, tc := range tests {
+		if got := tc.state.String(); got != tc.want {
+			t.Fatalf("ProviderState(%d).String() = %q, want %q", tc.state, got, tc.want)
+		}
+	}
+}
+
+func TestFindCLI(t *testing.T) {
+	home := t.TempDir()
+	pathDir := t.TempDir()
+	extraDir := filepath.Join(home, "custom-bin")
+	if err := os.MkdirAll(extraDir, 0o755); err != nil {
+		t.Fatalf("mkdir extraDir: %v", err)
+	}
+
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", pathDir)
+
+	// Found on PATH.
+	onPath := filepath.Join(pathDir, "tool-path")
+	if err := os.WriteFile(onPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write onPath: %v", err)
+	}
+	if got, ok := FindCLI("tool-path"); !ok || got != onPath {
+		t.Fatalf("FindCLI(PATH) = (%q, %v), want (%q, true)", got, ok, onPath)
+	}
+
+	// Non-executable file and directory must be skipped.
+	nonExec := filepath.Join(pathDir, "tool-nonexec")
+	if err := os.WriteFile(nonExec, []byte("data"), 0o644); err != nil {
+		t.Fatalf("write nonExec: %v", err)
+	}
+	if _, ok := FindCLI("tool-nonexec"); ok {
+		t.Fatalf("expected non-executable file to be skipped")
+	}
+	if err := os.MkdirAll(filepath.Join(pathDir, "tool-dir"), 0o755); err != nil {
+		t.Fatalf("mkdir tool-dir: %v", err)
+	}
+	if _, ok := FindCLI("tool-dir"); ok {
+		t.Fatalf("expected directory to be skipped")
+	}
+
+	// Found via ~/ expansion in extraDirs.
+	inExtra := filepath.Join(extraDir, "tool-extra")
+	if err := os.WriteFile(inExtra, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write inExtra: %v", err)
+	}
+	if got, ok := FindCLI("tool-extra", "~/custom-bin"); !ok || got != inExtra {
+		t.Fatalf("FindCLI(extraDirs) = (%q, %v), want (%q, true)", got, ok, inExtra)
+	}
+
+	if _, ok := FindCLI("definitely-missing-cli-xyz"); ok {
+		t.Fatalf("expected missing CLI to return ok=false")
+	}
+}
+
+func TestParseISO8601(t *testing.T) {
+	if _, ok := parseISO8601(""); ok {
+		t.Fatalf("expected empty string to fail")
+	}
+	if _, ok := parseISO8601("not-a-date"); ok {
+		t.Fatalf("expected invalid string to fail")
+	}
+	if _, ok := parseISO8601("2026-12-21T18:55:00Z"); !ok {
+		t.Fatalf("expected RFC3339 to parse")
+	}
+	if _, ok := parseISO8601("2026-12-21T18:55:00.123456789Z"); !ok {
+		t.Fatalf("expected RFC3339Nano to parse")
 	}
 }

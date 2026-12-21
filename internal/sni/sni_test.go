@@ -1,7 +1,11 @@
 package sni
 
 import (
+	"context"
+	"errors"
+	"log/slog"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -153,5 +157,260 @@ func TestDBusMenuLayoutSignaturesIDStabilityAndAsyncEvent(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("OnClick handler timed out / deadlocked")
+	}
+}
+
+func TestBuildTooltipAllStatesAndHelpers(t *testing.T) {
+	p := provider.NewCodex()
+
+	// Loading
+	if title, desc := BuildTooltip(p, ProviderResult{}); title != "Codex" || desc != "Loading…" {
+		t.Fatalf("loading tooltip = (%q, %q)", title, desc)
+	}
+	// Error without data
+	if _, desc := BuildTooltip(p, ProviderResult{State: provider.StateError, Err: "boom   reason"}); desc != "Unavailable: boom reason" {
+		t.Fatalf("error tooltip = %q", desc)
+	}
+	// Empty limits
+	if _, desc := BuildTooltip(p, ProviderResult{HasData: true, State: provider.StateActive}); desc != "No usage data" {
+		t.Fatalf("empty tooltip = %q", desc)
+	}
+	// Stale (prior limits + error)
+	_, staleDesc := BuildTooltip(p, ProviderResult{
+		HasData: true,
+		State:   provider.StateStale,
+		Err:     "timeout",
+		Snapshot: provider.UsageSnapshot{
+			Limits: []provider.UsageLimit{{Label: "Weekly", Used: 30, Total: 100, Unit: "%"}},
+		},
+	})
+	if staleDesc != "Weekly: 30.0%\nStale: timeout" {
+		t.Fatalf("stale tooltip = %q", staleDesc)
+	}
+
+	// compactReason truncation & whitespace collapse
+	long := strings.Repeat("word ", 30)
+	compacted := compactReason(long)
+	if len([]rune(compacted)) > 72 || !strings.HasSuffix(compacted, "…") {
+		t.Fatalf("compactReason = %q (len=%d)", compacted, len([]rune(compacted)))
+	}
+
+	// toggleString add / remove
+	l := toggleString([]string{"codex", "gemini"}, "gemini")
+	if len(l) != 1 || l[0] != "codex" {
+		t.Fatalf("toggle remove got %v", l)
+	}
+	l = toggleString(l, "claude")
+	if len(l) != 2 || l[1] != "claude" {
+		t.Fatalf("toggle add got %v", l)
+	}
+}
+
+func TestDBusMenuExtraMethods(t *testing.T) {
+	m := NewDBusMenu(nil)
+	clicked := make(chan int32, 2)
+	m.Update([]MenuItemSpec{
+		{Key: "a", Label: "Alpha", Enabled: true, Visible: true, OnClick: func() { clicked <- 1 }},
+		{
+			Key:     "sub",
+			Label:   "Sub",
+			Enabled: true,
+			Visible: true,
+			Children: []MenuItemSpec{
+				{Key: "b", Label: "Beta", Enabled: true, Visible: true, OnClick: func() { clicked <- 2 }},
+			},
+		},
+	})
+
+	// recursionDepth=0 returns no children.
+	_, root0, _ := m.GetLayout(0, 0, []string{"children-display"})
+	if len(root0.Children) != 0 {
+		t.Fatalf("expected 0 children with depth 0, got %d", len(root0.Children))
+	}
+
+	// Unknown parentID returns empty node.
+	_, missing, _ := m.GetLayout(999, -1, nil)
+	if missing.ID != 999 || len(missing.Children) != 0 {
+		t.Fatalf("unexpected missing node: %+v", missing)
+	}
+
+	// Fetch real IDs.
+	_, full, _ := m.GetLayout(0, -1, nil)
+	idA := full.Children[0].Value().(LayoutItem).ID
+
+	// GetGroupProperties & GetProperty
+	gp, _ := m.GetGroupProperties([]int32{idA, 999}, []string{"label"})
+	if len(gp) != 1 || gp[0].ID != idA || gp[0].Properties["label"].Value().(string) != "Alpha" {
+		t.Fatalf("unexpected GetGroupProperties: %+v", gp)
+	}
+	val, _ := m.GetProperty(idA, "label")
+	if val.Value().(string) != "Alpha" {
+		t.Fatalf("GetProperty(label) = %v, want Alpha", val.Value())
+	}
+	if empty, _ := m.GetProperty(999, "label"); empty.Value().(string) != "" {
+		t.Fatalf("expected empty variant for unknown ID")
+	}
+
+	// EventGroup triggers valid handler and reports missing IDs.
+	errs, _ := m.EventGroup([]MenuEvent{
+		{ID: idA, EventID: "clicked"},
+		{ID: 999, EventID: "clicked"},
+	})
+	if len(errs) != 1 || errs[0] != 999 {
+		t.Fatalf("EventGroup idErrors = %v, want [999]", errs)
+	}
+	select {
+	case got := <-clicked:
+		if got != 1 {
+			t.Fatalf("clicked = %d, want 1", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("EventGroup click timed out")
+	}
+
+	// AboutToShow / AboutToShowGroup
+	if need, _ := m.AboutToShow(0); need {
+		t.Fatalf("expected AboutToShow false")
+	}
+	upd, errIDs, _ := m.AboutToShowGroup([]int32{0})
+	if len(upd) != 0 || len(errIDs) != 0 {
+		t.Fatalf("unexpected AboutToShowGroup: %v, %v", upd, errIDs)
+	}
+}
+
+type stubTrayProvider struct {
+	id    string
+	name  string
+	calls atomic.Int32
+	fn    func(context.Context) (provider.UsageSnapshot, error)
+}
+
+func (s *stubTrayProvider) ID() string   { return s.id }
+func (s *stubTrayProvider) Name() string { return s.name }
+func (s *stubTrayProvider) Refresh(ctx context.Context) (provider.UsageSnapshot, error) {
+	s.calls.Add(1)
+	return s.fn(ctx)
+}
+
+func TestDaemonBuildMenuItemsAndRefreshAll(t *testing.T) {
+	var failCodex atomic.Bool
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+
+	codexProv := &stubTrayProvider{
+		id:   "codex",
+		name: "Codex",
+		fn: func(ctx context.Context) (provider.UsageSnapshot, error) {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+			if failCodex.Load() {
+				return provider.UsageSnapshot{}, errors.New("network down")
+			}
+			return provider.UsageSnapshot{
+				Timestamp: time.Now(),
+				Limits:    []provider.UsageLimit{{Label: "Weekly", Used: 22, Total: 100, Unit: "%"}},
+			}, nil
+		},
+	}
+	disabledProv := &stubTrayProvider{
+		id:   "claude",
+		name: "Claude",
+		fn: func(ctx context.Context) (provider.UsageSnapshot, error) {
+			return provider.UsageSnapshot{}, nil
+		},
+	}
+
+	cfg := config.Config{
+		SelectedProvider: "codex",
+		RefreshInterval:  "5m",
+		IconTheme:        config.ThemeDark,
+		Autostart:        true,
+		EnabledProviders: []string{"codex"},
+	}
+	d := &daemon{
+		version:  "v0.1.0",
+		logger:   slog.Default(),
+		allProvs: []provider.Provider{codexProv, disabledProv},
+		provByID: map[string]provider.Provider{"codex": codexProv, "claude": disabledProv},
+		cfg:      cfg,
+		results:  make(map[string]ProviderResult),
+	}
+
+	// First refresh: test in-flight guard while codex is blocked.
+	done := make(chan struct{})
+	go func() {
+		d.refreshAll(context.Background())
+		close(done)
+	}()
+	<-entered
+	d.refreshAll(context.Background()) // must return immediately without incrementing calls
+	close(release)
+	<-done
+
+	if codexProv.calls.Load() != 1 {
+		t.Fatalf("expected 1 codex call (in-flight guard), got %d", codexProv.calls.Load())
+	}
+	if disabledProv.calls.Load() != 0 {
+		t.Fatalf("disabled provider must not be refreshed, got %d calls", disabledProv.calls.Load())
+	}
+
+	d.mu.Lock()
+	res1 := d.results["codex"]
+	d.mu.Unlock()
+	if !res1.HasData || res1.State != provider.StateActive {
+		t.Fatalf("expected active snapshot, got %+v", res1)
+	}
+
+	// Second refresh fails -> transitions to StateStale preserving prior limits.
+	release = make(chan struct{})
+	close(release)
+	failCodex.Store(true)
+	d.refreshAll(context.Background())
+
+	d.mu.Lock()
+	res2 := d.results["codex"]
+	d.mu.Unlock()
+	if !res2.HasData || res2.State != provider.StateStale || len(res2.Snapshot.Limits) != 1 || res2.Err != "network down" {
+		t.Fatalf("expected stale result preserving snapshot, got %+v", res2)
+	}
+
+	// Verify buildMenuItems reflects selection, disabled omission, and strict int32 toggles.
+	menu := d.buildMenuItems(cfg, map[string]ProviderResult{"codex": res2})
+	var sawCodexChecked, sawClaude, sawSettings bool
+	for _, it := range menu {
+		if it.Key == "prov-codex" && it.Label == "✓ Codex" {
+			sawCodexChecked = true
+		}
+		if it.Key == "prov-claude" {
+			sawClaude = true
+		}
+		if it.Key == "settings" {
+			sawSettings = true
+			for _, sub := range it.Children {
+				if sub.Key == "settings-autostart" && (sub.ToggleType != "checkmark" || sub.ToggleState != 1) {
+					t.Fatalf("unexpected autostart toggle: %+v", sub)
+				}
+				if sub.Key == "settings-interval" {
+					for _, opt := range sub.Children {
+						if opt.Key == "interval-5m" && opt.ToggleState != 1 {
+							t.Fatalf("expected interval-5m checked, got %+v", opt)
+						}
+					}
+				}
+				if sub.Key == "settings-theme" {
+					for _, opt := range sub.Children {
+						if opt.Key == "theme-dark" && opt.ToggleState != 1 {
+							t.Fatalf("expected theme-dark checked, got %+v", opt)
+						}
+					}
+				}
+			}
+		}
+	}
+	if !sawCodexChecked || sawClaude || !sawSettings {
+		t.Fatalf("menu check failed: codex=%v claude=%v settings=%v", sawCodexChecked, sawClaude, sawSettings)
 	}
 }

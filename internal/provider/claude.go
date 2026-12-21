@@ -40,9 +40,20 @@ var (
 
 // Claude scrapes usage stats by running `claude` inside a PTY and sending `/status`.
 type Claude struct {
-	findCLI func() (string, bool)
-	workdir func() (string, error)
-	now     func() time.Time
+	findCLI       func() (string, bool)
+	workdir       func() (string, error)
+	now           func() time.Time
+	initialWait   time.Duration
+	dialogWait    time.Duration
+	settleWait    time.Duration
+	maxSettleWait time.Duration
+}
+
+func waitOrDefault(v, def time.Duration) time.Duration {
+	if v > 0 {
+		return v
+	}
+	return def
 }
 
 // NewClaude creates a Claude provider using default CLI discovery and XDG workdir.
@@ -132,18 +143,22 @@ func (c *Claude) Refresh(ctx context.Context) (UsageSnapshot, error) {
 	}()
 
 	var (
-		rawBuf          strings.Builder
-		statusSent      bool
-		themeDismissed  bool
-		trustDismissed  bool
-		arrowsSent      int
-		lastSnap        UsageSnapshot
-		hasUsage        bool
-		debounceTimer   = time.NewTimer(claudeInitialWait)
-		settleTimer     *time.Timer
-		settleCapTimer  *time.Timer
-		settleCh        <-chan time.Time
-		settleCapCh     <-chan time.Time
+		rawBuf         strings.Builder
+		statusSent     bool
+		themeDismissed bool
+		trustDismissed bool
+		arrowsSent     int
+		lastSnap       UsageSnapshot
+		hasUsage       bool
+		initDelay      = waitOrDefault(c.initialWait, claudeInitialWait)
+		dialogDelay    = waitOrDefault(c.dialogWait, claudeDialogWait)
+		settleDelay    = waitOrDefault(c.settleWait, claudeSettleWait)
+		maxSettleDelay = waitOrDefault(c.maxSettleWait, claudeMaxSettleWait)
+		debounceTimer  = time.NewTimer(initDelay)
+		settleTimer    *time.Timer
+		settleCapTimer *time.Timer
+		settleCh       <-chan time.Time
+		settleCapCh    <-chan time.Time
 	)
 	defer debounceTimer.Stop()
 	defer func() {
@@ -179,7 +194,7 @@ func (c *Claude) Refresh(ctx context.Context) (UsageSnapshot, error) {
 			}
 
 			if !statusSent {
-				resetTimer(debounceTimer, claudeInitialWait)
+				resetTimer(debounceTimer, initDelay)
 				continue
 			}
 
@@ -199,12 +214,12 @@ func (c *Claude) Refresh(ctx context.Context) (UsageSnapshot, error) {
 					lastSnap = snap
 					if !hasUsage {
 						hasUsage = true
-						settleTimer = time.NewTimer(claudeSettleWait)
-						settleCapTimer = time.NewTimer(claudeMaxSettleWait)
+						settleTimer = time.NewTimer(settleDelay)
+						settleCapTimer = time.NewTimer(maxSettleDelay)
 						settleCh = settleTimer.C
 						settleCapCh = settleCapTimer.C
 					} else {
-						resetTimer(settleTimer, claudeSettleWait)
+						resetTimer(settleTimer, settleDelay)
 					}
 				}
 			}
@@ -220,14 +235,14 @@ func (c *Claude) Refresh(ctx context.Context) (UsageSnapshot, error) {
 				themeDismissed = true
 				rawBuf.Reset()
 				_, _ = ptmx.Write([]byte("\r"))
-				resetTimer(debounceTimer, claudeDialogWait)
+				resetTimer(debounceTimer, dialogDelay)
 				continue
 			}
 			if !trustDismissed && (strings.Contains(compact, "Itrustthisfolder") || strings.Contains(compact, "trustthisfolder")) {
 				trustDismissed = true
 				rawBuf.Reset()
 				_, _ = ptmx.Write([]byte("\x1b[B\r"))
-				resetTimer(debounceTimer, claudeDialogWait)
+				resetTimer(debounceTimer, dialogDelay)
 				continue
 			}
 			if isClaudeAgentsView(stripped) {

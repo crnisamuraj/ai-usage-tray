@@ -1,0 +1,369 @@
+package sni
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/godbus/dbus/v5"
+
+	"github.com/crnisamuraj/ai-usage-tray/internal/icon"
+	"github.com/crnisamuraj/ai-usage-tray/internal/provider"
+)
+
+func startPrivateDBus(t *testing.T) string {
+	t.Helper()
+	bin, err := exec.LookPath("dbus-daemon")
+	if err != nil {
+		t.Skip("dbus-daemon not installed; skipping D-Bus integration test")
+	}
+
+	cmd := exec.Command(bin, "--session", "--print-address=1", "--nofork")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("dbus-daemon stdout pipe: %v", err)
+	}
+	cmd.Stderr = io.Discard
+
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start dbus-daemon: %v", err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	})
+
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read dbus-daemon address: %v", err)
+	}
+	addr := strings.TrimSpace(line)
+	if addr == "" {
+		t.Fatal("dbus-daemon printed empty address")
+	}
+	return addr
+}
+
+func dialPrivateBus(t *testing.T, addr string) *dbus.Conn {
+	t.Helper()
+	conn, err := dbus.Dial(addr)
+	if err != nil {
+		t.Fatalf("dbus.Dial: %v", err)
+	}
+	if err := conn.Auth(nil); err != nil {
+		_ = conn.Close()
+		t.Fatalf("conn.Auth: %v", err)
+	}
+	if err := conn.Hello(); err != nil {
+		_ = conn.Close()
+		t.Fatalf("conn.Hello: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = conn.Close()
+	})
+	return conn
+}
+
+func TestSingleInstanceDBus(t *testing.T) {
+	addr := startPrivateDBus(t)
+	conn1 := dialPrivateBus(t, addr)
+	conn2 := dialPrivateBus(t, addr)
+
+	if err := AcquireSingleInstance(conn1); err != nil {
+		t.Fatalf("conn1 AcquireSingleInstance failed: %v", err)
+	}
+	if err := AcquireSingleInstance(conn2); !errors.Is(err, ErrAlreadyRunning) {
+		t.Fatalf("conn2 AcquireSingleInstance = %v, want ErrAlreadyRunning", err)
+	}
+	if err := conn1.Close(); err != nil {
+		t.Fatalf("conn1 Close failed: %v", err)
+	}
+	// After primary owner disconnects, conn2 can acquire the name.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		err := AcquireSingleInstance(conn2)
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("conn2 failed to acquire after conn1 close: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestSNIItemAndDBusMenuOverDBus(t *testing.T) {
+	addr := startPrivateDBus(t)
+	server := dialPrivateBus(t, addr)
+	client := dialPrivateBus(t, addr)
+
+	refreshed := make(chan struct{}, 1)
+	clicked := make(chan struct{}, 1)
+
+	menu := NewDBusMenu(server)
+	if err := menu.Export(); err != nil {
+		t.Fatalf("menu.Export: %v", err)
+	}
+	menu.Update([]MenuItemSpec{
+		{
+			Key:         "refresh",
+			Label:       "Refresh_Now",
+			Enabled:     true,
+			Visible:     true,
+			ToggleType:  "checkmark",
+			ToggleState: 1,
+			OnClick:     func() { clicked <- struct{}{} },
+		},
+	})
+
+	item := NewItem(server, func() { refreshed <- struct{}{} })
+	initPixmaps := icon.Render(nil, icon.ThemeDarkPanel)
+	if err := item.Export(initPixmaps, Tooltip{Title: "Codex", Description: "Loading…"}); err != nil {
+		t.Fatalf("item.Export: %v", err)
+	}
+
+	// Subscribe client to SNI signals before emitting updates.
+	if err := client.AddMatchSignal(
+		dbus.WithMatchInterface(SNIInterface),
+		dbus.WithMatchObjectPath(SNIObjectPath),
+	); err != nil {
+		t.Fatalf("AddMatchSignal: %v", err)
+	}
+	sigCh := make(chan *dbus.Signal, 16)
+	client.Signal(sigCh)
+	defer client.RemoveSignal(sigCh)
+
+	sniObj := client.Object(item.BusName(), SNIObjectPath)
+
+	// Verify strict property wire types via GetAll.
+	var props map[string]dbus.Variant
+	if err := sniObj.Call("org.freedesktop.DBus.Properties.GetAll", 0, SNIInterface).Store(&props); err != nil {
+		t.Fatalf("SNI Properties.GetAll: %v", err)
+	}
+	if b, ok := props["ItemIsMenu"].Value().(bool); !ok || !b {
+		t.Fatalf("ItemIsMenu = %T(%v), want bool(true)", props["ItemIsMenu"].Value(), props["ItemIsMenu"].Value())
+	}
+	if s, ok := props["IconName"].Value().(string); !ok || s != "" {
+		t.Fatalf("IconName = %T(%q), want empty string", props["IconName"].Value(), props["IconName"].Value())
+	}
+	if w, ok := props["WindowId"].Value().(int32); !ok || w != 0 {
+		t.Fatalf("WindowId = %T(%v), want int32(0)", props["WindowId"].Value(), props["WindowId"].Value())
+	}
+	if p, ok := props["Menu"].Value().(dbus.ObjectPath); !ok || p != MenuObjectPath {
+		t.Fatalf("Menu = %T(%v), want %v", props["Menu"].Value(), props["Menu"].Value(), MenuObjectPath)
+	}
+	if c, ok := props["Category"].Value().(string); !ok || c != "ApplicationStatus" {
+		t.Fatalf("Category = %T(%v), want ApplicationStatus", props["Category"].Value(), props["Category"].Value())
+	}
+
+	// Verify SetIcon / SetTooltip emit once and deduplicate identical updates.
+	limits := []provider.UsageLimit{{Label: "Weekly", Used: 25, Total: 100, Unit: "%"}}
+	key := icon.RenderKey(limits, icon.ThemeDarkPanel)
+	item.SetIcon(key, icon.Render(limits, icon.ThemeDarkPanel))
+	item.SetIcon(key, icon.Render(limits, icon.ThemeDarkPanel)) // duplicate: no signal
+	item.SetTooltip("Codex", "Weekly: 25.0%")
+	item.SetTooltip("Codex", "Weekly: 25.0%") // duplicate: no signal
+
+	var iconSignals, ttSignals int
+	deadline := time.After(250 * time.Millisecond)
+collectLoop:
+	for {
+		select {
+		case sig := <-sigCh:
+			switch sig.Name {
+			case SNIInterface + ".NewIcon":
+				iconSignals++
+			case SNIInterface + ".NewToolTip":
+				ttSignals++
+			}
+		case <-deadline:
+			break collectLoop
+		}
+	}
+	if iconSignals != 1 || ttSignals != 1 {
+		t.Fatalf("expected 1 NewIcon and 1 NewToolTip signal, got icon=%d tooltip=%d", iconSignals, ttSignals)
+	}
+
+	// SecondaryActivate triggers async refresh callback.
+	if err := sniObj.Call(SNIInterface+".SecondaryActivate", 0, int32(0), int32(0)).Err; err != nil {
+		t.Fatalf("SecondaryActivate: %v", err)
+	}
+	select {
+	case <-refreshed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SecondaryActivate callback did not fire")
+	}
+
+	// Verify Activate, ContextMenu, Scroll no-ops succeed cleanly.
+	for _, call := range []*dbus.Call{
+		sniObj.Call(SNIInterface+".Activate", 0, int32(0), int32(0)),
+		sniObj.Call(SNIInterface+".ContextMenu", 0, int32(0), int32(0)),
+		sniObj.Call(SNIInterface+".Scroll", 0, int32(1), "vertical"),
+	} {
+		if call.Err != nil {
+			t.Fatalf("SNI method failed: %v", call.Err)
+		}
+	}
+
+	// Verify DBusMenu GetLayout & Event over real D-Bus wire encoding.
+	menuObj := client.Object(item.BusName(), MenuObjectPath)
+	var rev uint32
+	var layout LayoutItem
+	if err := menuObj.Call(MenuInterface+".GetLayout", 0, int32(0), int32(-1), []string{}).Store(&rev, &layout); err != nil {
+		t.Fatalf("DBusMenu.GetLayout over wire: %v", err)
+	}
+	if rev < 1 || len(layout.Children) != 1 {
+		t.Fatalf("unexpected wire layout: rev=%d children=%d", rev, len(layout.Children))
+	}
+	var child LayoutItem
+	if err := dbus.Store([]any{layout.Children[0].Value()}, &child); err != nil {
+		t.Fatalf("decode child LayoutItem from wire variant: %v", err)
+	}
+	if got := child.Properties["label"].Value().(string); got != "Refresh__Now" {
+		t.Fatalf("wire escaped label = %q, want Refresh__Now", got)
+	}
+	if ts, ok := child.Properties["toggle-state"].Value().(int32); !ok || ts != 1 {
+		t.Fatalf("wire toggle-state = %T(%v), want int32(1)", child.Properties["toggle-state"].Value(), child.Properties["toggle-state"].Value())
+	}
+
+	if err := menuObj.Call(MenuInterface+".Event", 0, child.ID, "clicked", dbus.MakeVariant(""), uint32(0)).Err; err != nil {
+		t.Fatalf("DBusMenu.Event over wire: %v", err)
+	}
+	select {
+	case <-clicked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DBusMenu wire click callback did not fire")
+	}
+
+	var needUpdate bool
+	if err := menuObj.Call(MenuInterface+".AboutToShow", 0, int32(0)).Store(&needUpdate); err != nil {
+		t.Fatalf("DBusMenu.AboutToShow: %v", err)
+	}
+}
+
+type fakeWatcher struct {
+	ch chan string
+}
+
+func (f *fakeWatcher) RegisterStatusNotifierItem(service string) *dbus.Error {
+	f.ch <- service
+	return nil
+}
+
+func TestWatcherAutoRegisterAndReconnect(t *testing.T) {
+	addr := startPrivateDBus(t)
+	itemConn := dialPrivateBus(t, addr)
+	watcher1Conn := dialPrivateBus(t, addr)
+	watcher2Conn := dialPrivateBus(t, addr)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const itemBusName = "org.kde.StatusNotifierItem-99999-1"
+	if err := WatchAndRegister(ctx, itemConn, itemBusName, slog.New(slog.NewTextHandler(io.Discard, nil))); err != nil {
+		t.Fatalf("WatchAndRegister: %v", err)
+	}
+
+	// Start watcher #1 AFTER WatchAndRegister (autostart race).
+	w1 := &fakeWatcher{ch: make(chan string, 2)}
+	if err := watcher1Conn.Export(w1, dbus.ObjectPath(watcherPath), watcherIf); err != nil {
+		t.Fatalf("export watcher1: %v", err)
+	}
+	if _, err := watcher1Conn.RequestName(watcherDest, dbus.NameFlagDoNotQueue); err != nil {
+		t.Fatalf("watcher1 RequestName: %v", err)
+	}
+	select {
+	case got := <-w1.ch:
+		if got != itemBusName {
+			t.Fatalf("watcher1 received %q, want %q", got, itemBusName)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WatchAndRegister did not register with late-starting watcher1")
+	}
+
+	// Simulate panel restart: watcher1 releases name, watcher2 claims it.
+	if _, err := watcher1Conn.ReleaseName(watcherDest); err != nil {
+		t.Fatalf("watcher1 ReleaseName: %v", err)
+	}
+	w2 := &fakeWatcher{ch: make(chan string, 2)}
+	if err := watcher2Conn.Export(w2, dbus.ObjectPath(watcherPath), watcherIf); err != nil {
+		t.Fatalf("export watcher2: %v", err)
+	}
+	if _, err := watcher2Conn.RequestName(watcherDest, dbus.NameFlagDoNotQueue); err != nil {
+		t.Fatalf("watcher2 RequestName: %v", err)
+	}
+	select {
+	case got := <-w2.ch:
+		if got != itemBusName {
+			t.Fatalf("watcher2 received %q, want %q", got, itemBusName)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WatchAndRegister did not re-register after watcher restart")
+	}
+}
+
+type fakePortalSettings struct {
+	scheme uint32
+}
+
+func (f *fakePortalSettings) Read(namespace, key string) (dbus.Variant, *dbus.Error) {
+	if namespace == portalAppearance && key == portalColorScheme {
+		// Mirror xdg-desktop-portal's real double-wrapped variant reply.
+		return dbus.MakeVariant(dbus.MakeVariant(f.scheme)), nil
+	}
+	return dbus.MakeVariant(uint32(0)), nil
+}
+
+func TestPortalColorSchemeReadAndWatch(t *testing.T) {
+	addr := startPrivateDBus(t)
+	portalConn := dialPrivateBus(t, addr)
+	clientConn := dialPrivateBus(t, addr)
+
+	ps := &fakePortalSettings{scheme: 2}
+	if err := portalConn.Export(ps, dbus.ObjectPath(portalPath), portalSettingsIf); err != nil {
+		t.Fatalf("export fake portal: %v", err)
+	}
+	if _, err := portalConn.RequestName(portalDest, dbus.NameFlagDoNotQueue); err != nil {
+		t.Fatalf("portal RequestName: %v", err)
+	}
+
+	got, err := DetectColorScheme(clientConn)
+	if err != nil {
+		t.Fatalf("DetectColorScheme: %v", err)
+	}
+	if got != 2 {
+		t.Fatalf("DetectColorScheme = %d, want 2", got)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	changed := make(chan uint32, 2)
+	if err := WatchColorScheme(ctx, clientConn, func(s uint32) {
+		changed <- s
+	}); err != nil {
+		t.Fatalf("WatchColorScheme: %v", err)
+	}
+
+	if err := portalConn.Emit(dbus.ObjectPath(portalPath), portalSettingsIf+".SettingChanged",
+		portalAppearance, portalColorScheme, dbus.MakeVariant(uint32(1))); err != nil {
+		t.Fatalf("Emit SettingChanged: %v", err)
+	}
+
+	select {
+	case s := <-changed:
+		if s != 1 {
+			t.Fatalf("SettingChanged scheme = %d, want 1", s)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WatchColorScheme did not receive SettingChanged signal")
+	}
+}

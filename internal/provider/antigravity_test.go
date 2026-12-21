@@ -1,7 +1,9 @@
 package provider
 
 import (
+	"context"
 	"math"
+	"strings"
 	"testing"
 	"time"
 )
@@ -127,4 +129,41 @@ func TestParseAntigravityJSONErrors(t *testing.T) {
 	if _, err := parseAntigravityJSON([]byte(`{"command":{"data":{"groups":[]}}}`), now); err == nil {
 		t.Fatalf("expected error on empty groups")
 	}
+}
+
+func TestAntigravityRefreshEndToEnd(t *testing.T) {
+	now := time.Date(2026, 12, 21, 17, 57, 0, 0, time.UTC)
+
+	t.Run("happy path", func(t *testing.T) {
+		script := writeFakeScript(t, "agy", `cat <<'EOF'
+{"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"name":"Five Hour","window":"5h","remaining_fraction":0.8,"reset_time":"2026-12-21T19:57:00Z"}]}]}}}
+EOF`)
+		a := &Antigravity{findCLI: func() (string, bool) { return script, true }, now: func() time.Time { return now }}
+		if a.Name() != "Antigravity" {
+			t.Fatalf("Name() = %q, want Antigravity", a.Name())
+		}
+		snap, err := a.Refresh(context.Background())
+		if err != nil {
+			t.Fatalf("Refresh failed: %v", err)
+		}
+		if len(snap.Limits) != 1 || snap.Limits[0].Label != "Gemini (5h)" || math.Abs(snap.Limits[0].Used-20) > 1e-6 {
+			t.Fatalf("unexpected limits: %+v", snap.Limits)
+		}
+	})
+
+	t.Run("non-zero exit with stderr", func(t *testing.T) {
+		script := writeFakeScript(t, "agy", `echo "not authenticated" >&2; exit 1`)
+		a := &Antigravity{findCLI: func() (string, bool) { return script, true }, now: func() time.Time { return now }}
+		_, err := a.Refresh(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "not authenticated") {
+			t.Fatalf("expected stderr error, got: %v", err)
+		}
+	})
+
+	t.Run("missing CLI", func(t *testing.T) {
+		a := &Antigravity{findCLI: func() (string, bool) { return "", false }, now: func() time.Time { return now }}
+		if _, err := a.Refresh(context.Background()); err == nil || !strings.Contains(err.Error(), "not found") {
+			t.Fatalf("expected not found error, got: %v", err)
+		}
+	})
 }

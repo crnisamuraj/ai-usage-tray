@@ -152,3 +152,93 @@ func TestSetAutostartAt(t *testing.T) {
 		t.Fatalf("idempotent disable autostart failed: %v", err)
 	}
 }
+
+func TestXDGConfigAndAutostartWrappers(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+
+	cfgPath, err := ConfigPath()
+	if err != nil {
+		t.Fatalf("ConfigPath failed: %v", err)
+	}
+	wantCfgPath := filepath.Join(xdg, AppName, "config.toml")
+	if cfgPath != wantCfgPath {
+		t.Fatalf("ConfigPath = %q, want %q", cfgPath, wantCfgPath)
+	}
+
+	// Load on missing file returns defaults.
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if !cfg.IsProviderEnabled("codex") || cfg.IsProviderEnabled("nonexistent") {
+		t.Fatalf("unexpected IsProviderEnabled results for %+v", cfg.EnabledProviders)
+	}
+
+	// EnsureConfigFile creates defaults if missing.
+	ensured, err := EnsureConfigFile()
+	if err != nil {
+		t.Fatalf("EnsureConfigFile create failed: %v", err)
+	}
+	if ensured != wantCfgPath {
+		t.Fatalf("EnsureConfigFile = %q, want %q", ensured, wantCfgPath)
+	}
+
+	// Save custom config and confirm EnsureConfigFile preserves it.
+	custom := DefaultConfig()
+	custom.SelectedProvider = "antigravity"
+	custom.RefreshInterval = "15m"
+	if err := Save(custom); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	if _, err := EnsureConfigFile(); err != nil {
+		t.Fatalf("EnsureConfigFile preserve failed: %v", err)
+	}
+	reloaded, err := Load()
+	if err != nil {
+		t.Fatalf("Load reloaded failed: %v", err)
+	}
+	if reloaded.SelectedProvider != "antigravity" || reloaded.RefreshInterval != "15m" {
+		t.Fatalf("EnsureConfigFile overwrote existing config: %+v", reloaded)
+	}
+
+	// Autostart wrappers respect XDG_CONFIG_HOME and $APPIMAGE.
+	asPath, err := AutostartPath()
+	if err != nil {
+		t.Fatalf("AutostartPath failed: %v", err)
+	}
+	wantASPath := filepath.Join(xdg, "autostart", "ai-usage-tray.desktop")
+	if asPath != wantASPath {
+		t.Fatalf("AutostartPath = %q, want %q", asPath, wantASPath)
+	}
+	t.Setenv("APPIMAGE", "/opt/ai-usage-tray.AppImage")
+	if err := SetAutostart(true); err != nil {
+		t.Fatalf("SetAutostart(true) failed: %v", err)
+	}
+	if !IsAutostartEnabled() {
+		t.Fatalf("expected IsAutostartEnabled() == true")
+	}
+	data, err := os.ReadFile(asPath)
+	if err != nil {
+		t.Fatalf("read autostart file failed: %v", err)
+	}
+	if !strings.Contains(string(data), "Exec=/opt/ai-usage-tray.AppImage") {
+		t.Fatalf("unexpected autostart Exec line:\n%s", string(data))
+	}
+	if err := SetAutostart(false); err != nil {
+		t.Fatalf("SetAutostart(false) failed: %v", err)
+	}
+	if IsAutostartEnabled() {
+		t.Fatalf("expected IsAutostartEnabled() == false")
+	}
+}
+
+func TestLoadFromMalformedTOML(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("selected_provider = [unterminated"), 0o600); err != nil {
+		t.Fatalf("write malformed config: %v", err)
+	}
+	if _, err := LoadFrom(path); err == nil {
+		t.Fatalf("expected error on malformed TOML")
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"os"
@@ -259,21 +260,25 @@ func toWaybar(rec statusRecord) waybarOutput {
 }
 
 func printStatusText(records []statusRecord) {
+	writeStatusText(os.Stdout, records)
+}
+
+func writeStatusText(w io.Writer, records []statusRecord) {
 	if len(records) == 0 {
-		fmt.Println("No enabled providers.")
+		fmt.Fprintln(w, "No enabled providers.")
 		return
 	}
 	for i, rec := range records {
 		if i > 0 {
-			fmt.Println()
+			fmt.Fprintln(w)
 		}
-		fmt.Printf("%s [%s]\n", rec.Name, rec.State)
+		fmt.Fprintf(w, "%s [%s]\n", rec.Name, rec.State)
 		if rec.State == provider.StateError.String() {
-			fmt.Printf("  Unavailable: %s\n", rec.Error)
+			fmt.Fprintf(w, "  Unavailable: %s\n", rec.Error)
 			continue
 		}
 		if len(rec.Limits) == 0 {
-			fmt.Println("  No usage data")
+			fmt.Fprintln(w, "  No usage data")
 			continue
 		}
 		for _, lim := range rec.Limits {
@@ -281,7 +286,7 @@ func printStatusText(records []statusRecord) {
 			if lim.ResetDescription != "" {
 				line += "  (" + lim.ResetDescription + ")"
 			}
-			fmt.Println(line)
+			fmt.Fprintln(w, line)
 		}
 	}
 }

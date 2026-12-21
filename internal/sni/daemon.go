@@ -310,13 +310,17 @@ func (d *daemon) render() {
 	if selRes.HasData {
 		limits = selRes.Snapshot.Limits
 	}
-	d.item.SetIcon(icon.RenderKey(limits, theme), icon.Render(limits, theme))
+	if d.item != nil {
+		d.item.SetIcon(icon.RenderKey(limits, theme), icon.Render(limits, theme))
 
-	title, desc := BuildTooltip(selProv, selRes)
-	d.item.SetTooltip(title, desc)
+		title, desc := BuildTooltip(selProv, selRes)
+		d.item.SetTooltip(title, desc)
+	}
 
-	menuItems := d.buildMenuItems(cfgCopy, resultsCopy)
-	d.menu.Update(menuItems)
+	if d.menu != nil {
+		menuItems := d.buildMenuItems(cfgCopy, resultsCopy)
+		d.menu.Update(menuItems)
+	}
 }
 
 func (d *daemon) buildMenuItems(cfg config.Config, results map[string]ProviderResult) []MenuItemSpec {

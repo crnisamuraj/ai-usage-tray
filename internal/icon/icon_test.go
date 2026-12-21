@@ -105,4 +105,37 @@ func TestRenderKeyDeduplication(t *testing.T) {
 	if k1 == k4 {
 		t.Fatalf("expected different key across themes")
 	}
+
+	k0 := RenderKey(nil, ThemeDarkPanel)
+	kTwo := RenderKey([]provider.UsageLimit{
+		{Used: 10, Total: 100},
+		{Used: 80, Total: 100},
+	}, ThemeDarkPanel)
+	if k0 == k1 || k1 == kTwo {
+		t.Fatalf("expected distinct keys for 0/1/2 limits: %q, %q, %q", k0, k1, kTwo)
+	}
+}
+
+func TestTinyFillAndZeroSize(t *testing.T) {
+	// Zero/negative size returns empty pixmap cleanly.
+	if pm := RenderSize(0, nil, ThemeDarkPanel); pm.Width != 0 || len(pm.Data) != 0 {
+		t.Fatalf("RenderSize(0) = %+v, want empty", pm)
+	}
+
+	// 1% and 3% produce fillW < barHeight on 22px (exercises tiny-fill SDF branch).
+	pm := RenderSize(22, []provider.UsageLimit{
+		{Used: 1, Total: 100},
+		{Used: 3, Total: 100},
+	}, ThemeDarkPanel)
+	if len(pm.Data) != 22*22*4 {
+		t.Fatalf("unexpected byte length: %d", len(pm.Data))
+	}
+	// Right edge of top bar must remain track-only alpha (~77).
+	if a, _, _, _ := pixelAt(pm, 18, 8); a < 70 || a > 85 {
+		t.Fatalf("tiny fill leaked to right edge: alpha=%d", a)
+	}
+	// Left edge of top bar should be strictly darker/more opaque than empty track.
+	if a, _, _, _ := pixelAt(pm, 2, 8); a == 0 {
+		t.Fatalf("expected non-zero alpha on left edge of tiny fill")
+	}
 }

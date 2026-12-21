@@ -20,11 +20,16 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Install dbus and squashfs-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dbus squashfs-tools
+
       - name: Run go vet
         run: go vet ./...
 
       - name: Run tests with race detector
-        run: go test -race -count=1 ./...
+        run: go test -race -count=1 -cover ./...
 
       - name: Build static binary (CGO_ENABLED=0)
         run: CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ./ai-usage-tray ./cmd/ai-usage-tray
@@ -33,3 +38,8 @@ jobs:
         run: |
           ldd ./ai-usage-tray 2>&1 || true
           ldd ./ai-usage-tray 2>&1 | grep -qiE "not a dynamic executable|statically linked"
+
+      - name: AppImage build and extract-and-run smoke test
+        run: |
+          VERSION=ci ARCH=x86_64 BIN_PATH=./ai-usage-tray OUT_DIR=dist ./packaging/appimage/build.sh
+          ./dist/ai-usage-tray-ci-x86_64.AppImage --appimage-extract-and-run version
