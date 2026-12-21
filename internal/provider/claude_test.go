@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -260,6 +263,7 @@ func TestClaudeRefreshFlows(t *testing.T) {
 		logPath := filepath.Join(t.TempDir(), "pty.log")
 		bin := makeFakeClaudeWrapper(t, "logged_out", logPath)
 		c := &Claude{
+			credsPath:     "",
 			findCLI:       func() (string, bool) { return bin, true },
 			workdir:       func() (string, error) { return t.TempDir(), nil },
 			now:           func() time.Time { return now },
@@ -281,6 +285,7 @@ func TestClaudeRefreshFlows(t *testing.T) {
 		logPath := filepath.Join(t.TempDir(), "agents.log")
 		bin := makeFakeClaudeWrapper(t, "agents_view", logPath)
 		c := &Claude{
+			credsPath:     "",
 			findCLI:       func() (string, bool) { return bin, true },
 			workdir:       func() (string, error) { return t.TempDir(), nil },
 			now:           func() time.Time { return now },
@@ -303,6 +308,7 @@ func TestClaudeRefreshFlows(t *testing.T) {
 		logPath := filepath.Join(t.TempDir(), "flow.log")
 		bin := makeFakeClaudeWrapper(t, "full_flow", logPath)
 		c := &Claude{
+			credsPath:     "",
 			findCLI:       func() (string, bool) { return bin, true },
 			workdir:       func() (string, error) { return t.TempDir(), nil },
 			now:           func() time.Time { return now },
@@ -330,6 +336,180 @@ func TestClaudeRefreshFlows(t *testing.T) {
 		data, _ := os.ReadFile(logPath)
 		if count := strings.Count(string(data), "\x1b[B\r"); count != 1 {
 			t.Fatalf("expected trust dialog Down+Enter once, got %d (log=%q)", count, string(data))
+		}
+	})
+}
+
+func TestParseClaudeOAuthUsage(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+
+	t.Run("all windows including enabled extra", func(t *testing.T) {
+		raw := []byte(`{
+			"five_hour": {"utilization": 18.5, "resets_at": "2026-12-21T15:30:00Z"},
+			"seven_day": {"utilization": 42.0, "resets_at": "2026-12-25T12:00:00Z"},
+			"seven_day_sonnet": {"utilization": 9.0, "resets_at": null},
+			"extra_usage": {"is_enabled": true, "utilization": 7.5}
+		}`)
+		snap, err := parseClaudeOAuthUsage(raw, now)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(snap.Limits) != 4 {
+			t.Fatalf("got %d limits, want 4: %+v", len(snap.Limits), snap.Limits)
+		}
+		if snap.Limits[0].Label != "Session" || snap.Limits[0].Used != 18.5 || snap.Limits[0].ResetDescription != "Resets in 3h 30m" {
+			t.Fatalf("unexpected Session: %+v", snap.Limits[0])
+		}
+		if snap.Limits[1].Label != "Weekly (all)" || snap.Limits[1].Used != 42 || snap.Limits[1].ResetDescription != "Resets in 4d 0h" {
+			t.Fatalf("unexpected Weekly (all): %+v", snap.Limits[1])
+		}
+		if snap.Limits[2].Label != "Weekly (Sonnet)" || snap.Limits[2].Used != 9 {
+			t.Fatalf("unexpected Weekly (Sonnet): %+v", snap.Limits[2])
+		}
+		if snap.Limits[3].Label != "Extra" || snap.Limits[3].Used != 7.5 {
+			t.Fatalf("unexpected Extra: %+v", snap.Limits[3])
+		}
+	})
+
+	t.Run("disabled extra skipped", func(t *testing.T) {
+		raw := []byte(`{
+			"five_hour": {"utilization": 10},
+			"extra_usage": {"is_enabled": false, "utilization": 99}
+		}`)
+		snap, err := parseClaudeOAuthUsage(raw, now)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(snap.Limits) != 1 {
+			t.Fatalf("got %d limits, want 1 (disabled extra must be skipped)", len(snap.Limits))
+		}
+	})
+
+	t.Run("empty and invalid", func(t *testing.T) {
+		if _, err := parseClaudeOAuthUsage([]byte(`{}`), now); err == nil {
+			t.Fatal("expected error for empty payload")
+		}
+		if _, err := parseClaudeOAuthUsage([]byte(`not-json`), now); err == nil {
+			t.Fatal("expected error for invalid JSON")
+		}
+	})
+}
+
+func TestClaudeRefreshOAuth(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+
+	writeCreds := func(t *testing.T, token string, expiresAt int64) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), ".credentials.json")
+		body := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":%q,"expiresAt":%d}}`, token, expiresAt)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatalf("write creds: %v", err)
+		}
+		return p
+	}
+
+	t.Run("happy path succeeds without CLI", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.Header.Get("Authorization"); got != "Bearer oauth-tok" {
+				t.Errorf("Authorization = %q, want Bearer oauth-tok", got)
+			}
+			if got := r.Header.Get("anthropic-beta"); got != "oauth-2025-04-20" {
+				t.Errorf("anthropic-beta = %q, want oauth-2025-04-20", got)
+			}
+			if got := r.Header.Get("User-Agent"); !strings.HasPrefix(got, "claude-code/") {
+				t.Errorf("User-Agent = %q, want claude-code/* prefix", got)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"five_hour":{"utilization":22,"resets_at":"2026-12-21T15:00:00Z"},"seven_day":{"utilization":55}}`))
+		}))
+		defer srv.Close()
+
+		c := &Claude{
+			httpClient: srv.Client(),
+			credsPath:  writeCreds(t, "oauth-tok", now.Add(time.Hour).UnixMilli()),
+			usageURL:   srv.URL,
+			findCLI:    func() (string, bool) { return "", false },
+			now:        func() time.Time { return now },
+		}
+		snap, err := c.Refresh(context.Background())
+		if err != nil {
+			t.Fatalf("OAuth Refresh failed: %v", err)
+		}
+		if len(snap.Limits) != 2 || snap.Limits[0].Used != 22 || snap.Limits[1].Used != 55 {
+			t.Fatalf("unexpected limits: %+v", snap.Limits)
+		}
+	})
+
+	t.Run("http 429 returns rate-limit error without invoking CLI", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		defer srv.Close()
+
+		var cliCalled atomic.Bool
+		c := &Claude{
+			httpClient: srv.Client(),
+			credsPath:  writeCreds(t, "oauth-tok", now.Add(time.Hour).UnixMilli()),
+			usageURL:   srv.URL,
+			findCLI: func() (string, bool) {
+				cliCalled.Store(true)
+				return "", false
+			},
+			now: func() time.Time { return now },
+		}
+		_, err := c.Refresh(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "429") {
+			t.Fatalf("expected 429 error, got: %v", err)
+		}
+		if cliCalled.Load() {
+			t.Fatal("must not fall through to CLI/PTY on HTTP 429")
+		}
+	})
+
+	t.Run("http 401 falls through to CLI preflight", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer srv.Close()
+
+		bin := makeFakeClaudeWrapper(t, "logged_out", filepath.Join(t.TempDir(), "pty.log"))
+		c := &Claude{
+			httpClient: srv.Client(),
+			credsPath:  writeCreds(t, "oauth-tok", now.Add(time.Hour).UnixMilli()),
+			usageURL:   srv.URL,
+			findCLI:    func() (string, bool) { return bin, true },
+			workdir:    func() (string, error) { return t.TempDir(), nil },
+			now:        func() time.Time { return now },
+		}
+		_, err := c.Refresh(context.Background())
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "not logged in") {
+			t.Fatalf("expected fallback to CLI auth preflight, got: %v", err)
+		}
+	})
+
+	t.Run("expired token skips HTTP request", func(t *testing.T) {
+		var hit atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hit.Store(true)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		bin := makeFakeClaudeWrapper(t, "logged_out", filepath.Join(t.TempDir(), "pty.log"))
+		c := &Claude{
+			httpClient: srv.Client(),
+			credsPath:  writeCreds(t, "old-tok", now.Add(-time.Hour).UnixMilli()),
+			usageURL:   srv.URL,
+			findCLI:    func() (string, bool) { return bin, true },
+			workdir:    func() (string, error) { return t.TempDir(), nil },
+			now:        func() time.Time { return now },
+		}
+		_, err := c.Refresh(context.Background())
+		if hit.Load() {
+			t.Fatal("expired token must not hit OAuth usage endpoint")
+		}
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "not logged in") {
+			t.Fatalf("expected fallback to CLI auth preflight, got: %v", err)
 		}
 	})
 }

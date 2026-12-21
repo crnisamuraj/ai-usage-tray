@@ -13,17 +13,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
-      - name: Install dbus and squashfs-tools
+      - name: Install dbus, squashfs-tools, and zsync
         run: |
           sudo apt-get update
-          sudo apt-get install -y dbus squashfs-tools
+          sudo apt-get install -y dbus squashfs-tools zsync
 
       - name: Run go vet
         run: go vet ./...
@@ -39,7 +39,9 @@ jobs:
           ldd ./ai-usage-tray 2>&1 || true
           ldd ./ai-usage-tray 2>&1 | grep -qiE "not a dynamic executable|statically linked"
 
-      - name: AppImage build and extract-and-run smoke test
+      - name: AppImage build, updateinfo, and extract-and-run smoke test
         run: |
           VERSION=ci ARCH=x86_64 BIN_PATH=./ai-usage-tray OUT_DIR=dist ./packaging/appimage/build.sh
+          ./dist/ai-usage-tray-ci-x86_64.AppImage --appimage-updateinfo | grep -qF "gh-releases-zsync|crnisamuraj|ai-usage-tray|latest|ai-usage-tray-*-x86_64.AppImage.zsync"
+          test -s ./dist/ai-usage-tray-ci-x86_64.AppImage.zsync
           ./dist/ai-usage-tray-ci-x86_64.AppImage --appimage-extract-and-run version

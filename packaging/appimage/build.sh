@@ -10,6 +10,7 @@ OUT_DIR="${OUT_DIR:-${REPO_ROOT}/dist}"
 URUNTIME_VERSION="${URUNTIME_VERSION:-v0.8.5}"
 URUNTIME_CACHE="${URUNTIME_CACHE:-${TMPDIR:-/tmp}/ai-usage-tray-uruntime}"
 BIN_PATH="${BIN_PATH:-}"
+UPDATE_INFO="${UPDATE_INFO:-}"
 
 case "${ARCH}" in
   x86_64|amd64)
@@ -25,6 +26,10 @@ case "${ARCH}" in
     exit 1
     ;;
 esac
+
+if [[ -z "${UPDATE_INFO}" ]]; then
+  UPDATE_INFO="gh-releases-zsync|crnisamuraj|ai-usage-tray|latest|ai-usage-tray-*-${ARCH}.AppImage.zsync"
+fi
 
 if ! command -v mksquashfs >/dev/null 2>&1; then
   echo "error: mksquashfs is required (install squashfs-tools)" >&2
@@ -77,6 +82,16 @@ if [[ ! -x "${URUNTIME_BIN}" ]]; then
   mv "${URUNTIME_BIN}.tmp" "${URUNTIME_BIN}"
 fi
 
+URUNTIME_WORK="${WORK_DIR}/uruntime"
+cp "${URUNTIME_BIN}" "${URUNTIME_WORK}"
+if [[ "${UPDATE_INFO}" != "none" ]]; then
+  echo "==> Embedding update info: ${UPDATE_INFO}"
+  (
+    cd "${REPO_ROOT}"
+    go run "${SCRIPT_DIR}/addupdinfo.go" "${URUNTIME_WORK}" "${UPDATE_INFO}"
+  )
+fi
+
 SQUASHFS="${WORK_DIR}/app.squashfs"
 echo "==> Packing SquashFS AppDir"
 if ! mksquashfs "${APPDIR}" "${SQUASHFS}" -root-owned -noappend -comp zstd -Xcompression-level 19 -b 1M >/dev/null; then
@@ -86,12 +101,16 @@ fi
 
 FILENAME="ai-usage-tray-${VERSION}-${ARCH}.AppImage"
 OUT_APPIMAGE="${OUT_DIR}/${FILENAME}"
-cat "${URUNTIME_BIN}" "${SQUASHFS}" > "${OUT_APPIMAGE}"
+cat "${URUNTIME_WORK}" "${SQUASHFS}" > "${OUT_APPIMAGE}"
 chmod 0755 "${OUT_APPIMAGE}"
 
 (
   cd "${OUT_DIR}"
   sha256sum "${FILENAME}" > "${FILENAME}.sha256"
+  if command -v zsyncmake >/dev/null 2>&1; then
+    zsyncmake -u "${FILENAME}" -o "${FILENAME}.zsync" "${FILENAME}" >/dev/null
+    echo "==> Generated ${OUT_DIR}/${FILENAME}.zsync"
+  fi
 )
 
 echo "==> Built ${OUT_APPIMAGE}"

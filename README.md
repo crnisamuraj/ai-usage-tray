@@ -32,7 +32,7 @@ AppImages are packaged with [`uruntime`](https://github.com/VHSgunzo/uruntime) (
    chmod +x ai-usage-tray-*.AppImage
    ./ai-usage-tray-*.AppImage
    ```
-3. *(Optional)* Integrate with **[Gear Lever](https://flathub.org/apps/it.mijorus.gearlever)** for desktop menu integration and easy AppImage updates.
+3. *(Optional)* Integrate with **[Gear Lever](https://flathub.org/apps/it.mijorus.gearlever)** for desktop menu integration and automatic updates (AppImages embed `gh-releases-zsync` update info and ship with matching `.zsync` files on GitHub Releases).
 4. On environments without FUSE, run with `--appimage-extract-and-run`:
    ```bash
    ./ai-usage-tray-*.AppImage --appimage-extract-and-run
@@ -108,7 +108,7 @@ enabled_providers = ["codex", "antigravity", "gemini", "claude"]
 - **Codex** (`codex app-server`): Uses your installed `codex` CLI (`-s read-only -a never`).
 - **Antigravity** (`agy usage --json`): Uses your installed `agy` CLI.
 - **Gemini** (`~/.gemini/oauth_creds.json`): Reads the existing access token without embedding Google's OAuth client secret. To enable automatic token refresh when expired, optionally set `AI_USAGE_TRAY_GEMINI_CLIENT_ID` and `AI_USAGE_TRAY_GEMINI_CLIENT_SECRET`; otherwise re-authenticate with the Gemini CLI or use the Antigravity (`agy`) provider.
-- **Claude** (`claude`): Checks `claude auth status --json` first and then scrapes `/status` in a dedicated workdir (`~/.local/share/ai-usage-tray/claude-workdir`). Guards against Claude Code's `agents` view so stray background sessions are never spawned.
+- **Claude** (`claude`): Queries Anthropic's OAuth usage API (`~/.claude/.credentials.json` → `GET /api/oauth/usage`) first for instant, zero-PTY results when a valid token is available; falls back cleanly to `claude auth status --json` and PTY `/status` scraping in a dedicated workdir (`~/.local/share/ai-usage-tray/claude-workdir`). Guards against Claude Code's `agents` view so stray background sessions are never spawned.
 
 ## Autostart
 

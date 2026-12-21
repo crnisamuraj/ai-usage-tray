@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,16 +20,18 @@ import (
 )
 
 const (
-	claudeTimeout        = 30 * time.Second
-	claudeAuthTimeout    = 5 * time.Second
-	claudeInitialWait    = 1500 * time.Millisecond
-	claudeDialogWait     = 3000 * time.Millisecond
-	claudeSettleWait     = 400 * time.Millisecond
-	claudeMaxSettleWait  = 1500 * time.Millisecond
-	claudeTermGraceWait  = 300 * time.Millisecond
-	claudePTYRows        = 40
-	claudePTYCols        = 120
-	claudeMaxBufferBytes = 512 * 1024
+	defaultClaudeUsageURL = "https://api.anthropic.com/api/oauth/usage"
+	claudeAPITimeout      = 15 * time.Second
+	claudeTimeout         = 30 * time.Second
+	claudeAuthTimeout     = 5 * time.Second
+	claudeInitialWait     = 1500 * time.Millisecond
+	claudeDialogWait      = 3000 * time.Millisecond
+	claudeSettleWait      = 400 * time.Millisecond
+	claudeMaxSettleWait   = 1500 * time.Millisecond
+	claudeTermGraceWait   = 300 * time.Millisecond
+	claudePTYRows         = 40
+	claudePTYCols         = 120
+	claudeMaxBufferBytes  = 512 * 1024
 )
 
 var (
@@ -38,8 +42,12 @@ var (
 	claudeDateTime  = regexp.MustCompile(`^([A-Za-z]+)\s+(\d{1,2}),?\s+(.+)$`)
 )
 
-// Claude scrapes usage stats by running `claude` inside a PTY and sending `/status`.
+// Claude fetches usage stats via Anthropic's OAuth usage API when valid credentials
+// exist in ~/.claude/.credentials.json, falling back to CLI auth check + PTY `/status`.
 type Claude struct {
+	httpClient    *http.Client
+	credsPath     string
+	usageURL      string
 	findCLI       func() (string, bool)
 	workdir       func() (string, error)
 	now           func() time.Time
@@ -56,12 +64,20 @@ func waitOrDefault(v, def time.Duration) time.Duration {
 	return def
 }
 
-// NewClaude creates a Claude provider using default CLI discovery and XDG workdir.
+// NewClaude creates a Claude provider using OAuth-first API discovery with CLI/PTY fallback.
 func NewClaude() *Claude {
+	home, _ := os.UserHomeDir()
+	credsPath := ""
+	if home != "" {
+		credsPath = filepath.Join(home, ".claude", ".credentials.json")
+	}
 	return &Claude{
-		findCLI: func() (string, bool) { return FindCLI("claude", "/opt/claude-code/bin") },
-		workdir: claudeWorkdir,
-		now:     time.Now,
+		httpClient: &http.Client{Timeout: claudeAPITimeout},
+		credsPath:  credsPath,
+		usageURL:   defaultClaudeUsageURL,
+		findCLI:    func() (string, bool) { return FindCLI("claude", "/opt/claude-code/bin") },
+		workdir:    claudeWorkdir,
+		now:        time.Now,
 	}
 }
 
@@ -85,6 +101,12 @@ func claudeWorkdir() (string, error) {
 }
 
 func (c *Claude) Refresh(ctx context.Context) (UsageSnapshot, error) {
+	if c.credsPath != "" && c.usageURL != "" {
+		if snap, handled, err := c.fetchOAuthUsage(ctx); handled {
+			return snap, err
+		}
+	}
+
 	bin, ok := c.findCLI()
 	if !ok {
 		return UsageSnapshot{}, errors.New("claude CLI not found")
@@ -285,6 +307,123 @@ func (c *Claude) Refresh(ctx context.Context) (UsageSnapshot, error) {
 			return UsageSnapshot{}, errors.New("claude exited before usage was parsed")
 		}
 	}
+}
+
+func (c *Claude) fetchOAuthUsage(ctx context.Context) (UsageSnapshot, bool, error) {
+	data, err := os.ReadFile(c.credsPath)
+	if err != nil {
+		return UsageSnapshot{}, false, nil
+	}
+	var creds struct {
+		ClaudeAiOauth *struct {
+			AccessToken string `json:"accessToken"`
+			ExpiresAt   int64  `json:"expiresAt"`
+		} `json:"claudeAiOauth"`
+	}
+	if err := json.Unmarshal(data, &creds); err != nil || creds.ClaudeAiOauth == nil {
+		return UsageSnapshot{}, false, nil
+	}
+	token := strings.TrimSpace(creds.ClaudeAiOauth.AccessToken)
+	if token == "" {
+		return UsageSnapshot{}, false, nil
+	}
+	now := c.now()
+	if exp := creds.ClaudeAiOauth.ExpiresAt; exp > 0 && now.UnixMilli() >= exp-60_000 {
+		return UsageSnapshot{}, false, nil
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.usageURL, nil)
+	if err != nil {
+		return UsageSnapshot{}, false, nil
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
+	req.Header.Set("User-Agent", "claude-code/2.1.0")
+	req.Header.Set("Accept", "application/json")
+
+	client := c.httpClient
+	if client == nil {
+		client = &http.Client{Timeout: claudeAPITimeout}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return UsageSnapshot{}, false, nil
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return UsageSnapshot{}, true, errors.New("Claude usage API rate-limited (HTTP 429)")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return UsageSnapshot{}, false, nil
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return UsageSnapshot{}, false, nil
+	}
+	snap, err := parseClaudeOAuthUsage(body, now)
+	if err != nil {
+		return UsageSnapshot{}, false, nil
+	}
+	return snap, true, nil
+}
+
+type claudeOAuthWindow struct {
+	Utilization *float64 `json:"utilization"`
+	ResetsAt    string   `json:"resets_at"`
+}
+
+func parseClaudeOAuthUsage(data []byte, now time.Time) (UsageSnapshot, error) {
+	var raw struct {
+		FiveHour       *claudeOAuthWindow `json:"five_hour"`
+		SevenDay       *claudeOAuthWindow `json:"seven_day"`
+		SevenDaySonnet *claudeOAuthWindow `json:"seven_day_sonnet"`
+		ExtraUsage     *struct {
+			IsEnabled   bool     `json:"is_enabled"`
+			Utilization *float64 `json:"utilization"`
+		} `json:"extra_usage"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return UsageSnapshot{}, fmt.Errorf("parse Claude OAuth usage: %w", err)
+	}
+
+	snap := UsageSnapshot{
+		Timestamp: now,
+		Limits:    make([]UsageLimit, 0, 4),
+	}
+	appendWin := func(label string, w *claudeOAuthWindow) {
+		if w == nil || w.Utilization == nil {
+			return
+		}
+		lim := UsageLimit{
+			Label: label,
+			Used:  clampPercent(*w.Utilization),
+			Total: 100.0,
+			Unit:  "%",
+		}
+		if t, ok := parseISO8601(w.ResetsAt); ok {
+			lim.ResetDescription = FormatResetDuration(t, now)
+		}
+		snap.Limits = append(snap.Limits, lim)
+	}
+
+	appendWin("Session", raw.FiveHour)
+	appendWin("Weekly (all)", raw.SevenDay)
+	appendWin("Weekly (Sonnet)", raw.SevenDaySonnet)
+	if raw.ExtraUsage != nil && raw.ExtraUsage.IsEnabled && raw.ExtraUsage.Utilization != nil {
+		snap.Limits = append(snap.Limits, UsageLimit{
+			Label: "Extra",
+			Used:  clampPercent(*raw.ExtraUsage.Utilization),
+			Total: 100.0,
+			Unit:  "%",
+		})
+	}
+
+	if len(snap.Limits) == 0 {
+		return UsageSnapshot{}, errors.New("Claude OAuth usage response contained no active windows")
+	}
+	return snap, nil
 }
 
 func checkClaudeAuth(ctx context.Context, bin string) error {
