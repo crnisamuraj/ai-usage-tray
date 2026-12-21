@@ -258,3 +258,21 @@ func TestLoadFromMalformedTOML(t *testing.T) {
 		t.Fatalf("expected error on malformed TOML")
 	}
 }
+
+func TestKnownAndDefaultEnabledProviders(t *testing.T) {
+	if len(KnownProviders) != 11 {
+		t.Fatalf("len(KnownProviders) = %d, want 11: %v", len(KnownProviders), KnownProviders)
+	}
+	if len(DefaultEnabledProviders) == 0 {
+		t.Fatalf("DefaultEnabledProviders must not be empty")
+	}
+	for _, id := range DefaultEnabledProviders {
+		if !isKnownProvider(id) {
+			t.Fatalf("default enabled provider %q is not in KnownProviders", id)
+		}
+	}
+	cfg := Config{EnabledProviders: append([]string(nil), KnownProviders...)}.Normalize()
+	if !reflect.DeepEqual(cfg.EnabledProviders, KnownProviders) {
+		t.Fatalf("Normalize altered KnownProviders: got %v, want %v", cfg.EnabledProviders, KnownProviders)
+	}
+}

@@ -29,7 +29,30 @@ const (
 )
 
 // KnownProviders lists all supported provider IDs in canonical display order.
-var KnownProviders = []string{"codex", "antigravity", "gemini", "claude", "copilot", "openrouter"}
+var KnownProviders = []string{
+	"codex",
+	"antigravity",
+	"gemini",
+	"claude",
+	"copilot",
+	"cursor",
+	"openrouter",
+	"deepseek",
+	"zai",
+	"anthropic-api",
+	"openai-api",
+}
+
+// DefaultEnabledProviders lists zero-config/local-auth providers enabled by default
+// so fresh installs do not surface API-key-missing errors before configuration.
+var DefaultEnabledProviders = []string{
+	"codex",
+	"antigravity",
+	"gemini",
+	"claude",
+	"copilot",
+	"cursor",
+}
 
 // DefaultNotifyThresholds lists default usage percentages that trigger desktop alerts.
 var DefaultNotifyThresholds = []int{80, 95}
@@ -54,7 +77,7 @@ func DefaultConfig() Config {
 		Autostart:        false,
 		Notifications:    true,
 		NotifyThresholds: slices.Clone(DefaultNotifyThresholds),
-		EnabledProviders: slices.Clone(KnownProviders),
+		EnabledProviders: slices.Clone(DefaultEnabledProviders),
 	}
 }
 
@@ -100,7 +123,7 @@ func (c Config) Normalize() Config {
 	}
 
 	if out.EnabledProviders == nil {
-		out.EnabledProviders = slices.Clone(KnownProviders)
+		out.EnabledProviders = slices.Clone(DefaultEnabledProviders)
 	} else {
 		seen := make(map[string]struct{}, len(out.EnabledProviders))
 		filtered := make([]string, 0, len(out.EnabledProviders))

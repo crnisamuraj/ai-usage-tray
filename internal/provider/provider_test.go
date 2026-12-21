@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -152,5 +153,60 @@ func TestParseISO8601(t *testing.T) {
 	}
 	if got := expandHome("", "/tmp/h"); got != "" {
 		t.Fatalf("expandHome('') = %q, want empty", got)
+	}
+}
+
+func TestSharedSecretAndParseHelpers(t *testing.T) {
+	keyFile := filepath.Join(t.TempDir(), "test.key")
+	if err := os.WriteFile(keyFile, []byte("  from-file  \nsecond-line\n"), 0o600); err != nil {
+		t.Fatalf("write keyFile: %v", err)
+	}
+
+	if got := resolveSecret(func(k string) string {
+		if k == "SECONDARY" {
+			return "from-env"
+		}
+		return ""
+	}, []string{"PRIMARY", "SECONDARY"}, func() string { return keyFile }); got != "from-env" {
+		t.Fatalf("resolveSecret(env) = %q, want from-env", got)
+	}
+
+	if got := resolveSecret(func(string) string { return "   " }, []string{"PRIMARY"}, func() string { return keyFile }); got != "from-file" {
+		t.Fatalf("resolveSecret(file) = %q, want from-file", got)
+	}
+
+	if got := parsePositiveFloatEnv(func(string) string { return "42.5" }, "BUDGET"); got != 42.5 {
+		t.Fatalf("parsePositiveFloatEnv(42.5) = %v", got)
+	}
+	for _, bad := range []string{"", "0", "-5", "abc", "NaN", "Inf"} {
+		if got := parsePositiveFloatEnv(func(string) string { return bad }, "BUDGET"); got != 0 {
+			t.Fatalf("parsePositiveFloatEnv(%q) = %v, want 0", bad, got)
+		}
+	}
+
+	cases := []struct {
+		raw     string
+		want    float64
+		wantErr bool
+	}{
+		{"", 0, false},
+		{"null", 0, false},
+		{`""`, 0, false},
+		{"12.5", 12.5, false},
+		{`"41280.000000"`, 41280, false},
+		{`"abc"`, 0, true},
+		{`NaN`, 0, true},
+	}
+	for _, tc := range cases {
+		got, err := parseFlexFloat(json.RawMessage(tc.raw))
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("parseFlexFloat(%s): expected error, got %v", tc.raw, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Fatalf("parseFlexFloat(%s) = (%v, %v), want (%v, nil)", tc.raw, got, err, tc.want)
+		}
 	}
 }

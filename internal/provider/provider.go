@@ -2,10 +2,15 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"math"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -68,7 +73,19 @@ type Provider interface {
 }
 
 // Order lists all built-in provider IDs in canonical display order.
-var Order = []string{"codex", "antigravity", "gemini", "claude", "copilot", "openrouter"}
+var Order = []string{
+	"codex",
+	"antigravity",
+	"gemini",
+	"claude",
+	"copilot",
+	"cursor",
+	"openrouter",
+	"deepseek",
+	"zai",
+	"anthropic-api",
+	"openai-api",
+}
 
 // All returns a fresh slice of all built-in providers in canonical order.
 func All() []Provider {
@@ -78,7 +95,12 @@ func All() []Provider {
 		NewGemini(),
 		NewClaude(),
 		NewCopilot(),
+		NewCursor(),
 		NewOpenRouter(),
+		NewDeepSeek(),
+		NewZai(),
+		NewAnthropicAPI(),
+		NewOpenAIAPI(),
 	}
 }
 
@@ -95,8 +117,18 @@ func ByID(id string) (Provider, bool) {
 		return NewClaude(), true
 	case "copilot":
 		return NewCopilot(), true
+	case "cursor":
+		return NewCursor(), true
 	case "openrouter":
 		return NewOpenRouter(), true
+	case "deepseek":
+		return NewDeepSeek(), true
+	case "zai":
+		return NewZai(), true
+	case "anthropic-api":
+		return NewAnthropicAPI(), true
+	case "openai-api":
+		return NewOpenAIAPI(), true
 	default:
 		return nil, false
 	}
@@ -218,4 +250,99 @@ func parseISO8601(raw string) (time.Time, bool) {
 		return t, true
 	}
 	return time.Time{}, false
+}
+
+func defaultKeyFile(filename string) func() string {
+	return func() string {
+		dir, err := os.UserConfigDir()
+		if err != nil {
+			return ""
+		}
+		return filepath.Join(dir, "ai-usage-tray", filename)
+	}
+}
+
+func resolveSecret(getenv func(string) string, envVars []string, keyFilePath func() string) string {
+	if getenv != nil {
+		for _, k := range envVars {
+			if val := strings.TrimSpace(getenv(k)); val != "" {
+				return val
+			}
+		}
+	}
+	if keyFilePath != nil {
+		if p := keyFilePath(); p != "" {
+			if data, err := os.ReadFile(p); err == nil {
+				line := strings.TrimSpace(strings.SplitN(string(data), "\n", 2)[0])
+				if line != "" {
+					return line
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func parsePositiveFloatEnv(getenv func(string) string, envVar string) float64 {
+	if getenv == nil {
+		return 0
+	}
+	raw := strings.TrimSpace(getenv(envVar))
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
+}
+
+func doJSONRequest(ctx context.Context, client *http.Client, method, targetURL string, headers map[string]string, body io.Reader) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, method, targetURL, body)
+	if err != nil {
+		return nil, 0, err
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+	return data, resp.StatusCode, nil
+}
+
+func parseFlexFloat(raw json.RawMessage) (float64, error) {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return 0, nil
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		var str string
+		if err := json.Unmarshal(raw, &str); err != nil {
+			return 0, err
+		}
+		str = strings.TrimSpace(str)
+		if str == "" {
+			return 0, nil
+		}
+		v, err := strconv.ParseFloat(str, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, fmt.Errorf("invalid numeric string %q", str)
+		}
+		return v, nil
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, fmt.Errorf("invalid number %q", s)
+	}
+	return v, nil
 }

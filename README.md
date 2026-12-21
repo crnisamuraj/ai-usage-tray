@@ -1,6 +1,6 @@
 # ai-usage-tray
 
-A Wayland-first, cross-desktop Linux system tray daemon and CLI that tracks AI coding provider usage limits (Codex, Antigravity, Gemini, Claude, Copilot, OpenRouter) with zero Qt, GTK, or CGO dependencies.
+A Wayland-first, cross-desktop Linux system tray daemon and CLI that tracks AI coding provider usage limits (Codex, Antigravity, Gemini, Claude, Copilot, Cursor, OpenRouter, DeepSeek, Z.ai / GLM, Anthropic API, OpenAI API) with zero Qt, GTK, or CGO dependencies.
 
 ## Features
 
@@ -109,7 +109,9 @@ icon_theme = "auto"              # "auto", "light", "dark"
 autostart = false
 notifications = true
 notify_thresholds = [80, 95]
-enabled_providers = ["codex", "antigravity", "gemini", "claude", "copilot", "openrouter"]
+enabled_providers = ["codex", "antigravity", "gemini", "claude", "copilot", "cursor"]
+# Optional API-key / admin-key providers (enable in Settings → Providers or here):
+# "openrouter", "deepseek", "zai", "anthropic-api", "openai-api"
 ```
 
 ## Providers & Auth Notes
@@ -119,7 +121,13 @@ enabled_providers = ["codex", "antigravity", "gemini", "claude", "copilot", "ope
 - **Gemini** (`~/.gemini/oauth_creds.json`): Reads the existing access token without embedding Google's OAuth client secret. To enable automatic token refresh when expired, optionally set `AI_USAGE_TRAY_GEMINI_CLIENT_ID` and `AI_USAGE_TRAY_GEMINI_CLIENT_SECRET`; otherwise re-authenticate with the Gemini CLI or use the Antigravity (`agy`) provider.
 - **Claude** (`claude`): Queries Anthropic's OAuth usage API (`~/.claude/.credentials.json` → `GET /api/oauth/usage`) first for instant, zero-PTY results when a valid token is available; falls back cleanly to `claude auth status --json` and PTY `/status` scraping in a dedicated workdir (`~/.local/share/ai-usage-tray/claude-workdir`). Guards against Claude Code's `agents` view so stray background sessions are never spawned.
 - **Copilot** (`copilot`): Queries `GET https://api.github.com/copilot_internal/user` for monthly quota snapshots (`Premium`, `Chat`, `Completions`), automatically skipping unmetered or unlimited buckets. Token lookup order: `AI_USAGE_TRAY_COPILOT_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, `~/.config/github-copilot/{apps,hosts}.json`, then `gh auth token`.
+- **Cursor** (`cursor`): Queries `GET https://cursor.com/api/usage-summary` for plan, on-demand, or API pool usage percentages. Token lookup order: `AI_USAGE_TRAY_CURSOR_SESSION_TOKEN`, `CURSOR_SESSION_TOKEN`, `~/.config/ai-usage-tray/cursor.key`, then read-only `sqlite3` CLI lookup of `cursorAuth/accessToken` in `~/.config/Cursor/User/globalStorage/state.vscdb` (no CGO). Accepts either `<user_id>::<jwt>` / `WorkosCursorSessionToken=...` or a raw Cursor access JWT with a `sub` claim.
 - **OpenRouter** (`openrouter`): Queries `GET https://openrouter.ai/api/v1/key` (plus best-effort `GET /api/v1/credits` when using an admin/management key). Key lookup order: `AI_USAGE_TRAY_OPENROUTER_API_KEY`, `OPENROUTER_API_KEY`, then `~/.config/ai-usage-tray/openrouter.key`.
+- **DeepSeek** (`deepseek`): Queries `GET https://api.deepseek.com/user/balance` for remaining USD/CNY balance (top-up + granted breakdown). Key lookup order: `AI_USAGE_TRAY_DEEPSEEK_API_KEY`, `DEEPSEEK_API_KEY`, then `~/.config/ai-usage-tray/deepseek.key`. Optionally set `AI_USAGE_TRAY_DEEPSEEK_BUDGET` to display usage against a target budget.
+- **Z.ai / GLM** (`zai`): Queries `GET https://api.z.ai/api/monitor/usage/quota/limit` (override base URL with `AI_USAGE_TRAY_ZAI_BASE_URL`, e.g. `https://open.bigmodel.cn` for China mainland) for rolling token and monthly tool quotas. Key lookup order: `AI_USAGE_TRAY_ZAI_API_KEY`, `ZAI_API_KEY`, `ZHIPU_API_KEY`, then `~/.config/ai-usage-tray/zai.key`.
+- **Anthropic API** (`anthropic-api`): Queries `GET https://api.anthropic.com/v1/organizations/cost_report` for current-month and today USD spend (converts Anthropic's cent-denominated strings to USD). Requires an **Admin API key** (`sk-ant-admin...`): `AI_USAGE_TRAY_ANTHROPIC_ADMIN_KEY`, `ANTHROPIC_ADMIN_KEY`, then `~/.config/ai-usage-tray/anthropic-admin.key`. Optionally set `AI_USAGE_TRAY_ANTHROPIC_BUDGET_USD` to display progress against a monthly budget.
+- **OpenAI API** (`openai-api`): Queries `GET https://api.openai.com/v1/organization/costs` for current-month and today USD spend. Requires an **Organization Admin API key**: `AI_USAGE_TRAY_OPENAI_ADMIN_KEY`, `OPENAI_ADMIN_KEY`, then `~/.config/ai-usage-tray/openai-admin.key`. Optionally set `AI_USAGE_TRAY_OPENAI_BUDGET_USD` to display progress against a monthly budget.
+- **Google AI Studio / Gemini Developer API spend:** Not included because Google does not expose a per-API-key spend endpoint (GCP billing requires Cloud Billing IAM + BigQuery export). Use the `gemini` and `antigravity` providers for Google quota tracking.
 
 ## Autostart
 
