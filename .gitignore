@@ -1,0 +1,7 @@
+/ai-usage-tray
+*.AppImage
+*.sha256
+dist/
+AppDir/
+*.test
+coverage.out
