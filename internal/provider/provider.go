@@ -68,7 +68,7 @@ type Provider interface {
 }
 
 // Order lists all built-in provider IDs in canonical display order.
-var Order = []string{"codex", "antigravity", "gemini", "claude"}
+var Order = []string{"codex", "antigravity", "gemini", "claude", "copilot", "openrouter"}
 
 // All returns a fresh slice of all built-in providers in canonical order.
 func All() []Provider {
@@ -77,6 +77,8 @@ func All() []Provider {
 		NewAntigravity(),
 		NewGemini(),
 		NewClaude(),
+		NewCopilot(),
+		NewOpenRouter(),
 	}
 }
 
@@ -91,6 +93,10 @@ func ByID(id string) (Provider, bool) {
 		return NewGemini(), true
 	case "claude":
 		return NewClaude(), true
+	case "copilot":
+		return NewCopilot(), true
+	case "openrouter":
+		return NewOpenRouter(), true
 	default:
 		return nil, false
 	}

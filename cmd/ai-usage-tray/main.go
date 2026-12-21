@@ -187,7 +187,7 @@ func runStatus(args []string) int {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	jsonOut := fs.Bool("json", false, "output machine-readable JSON")
 	waybarOut := fs.Bool("waybar", false, "output Waybar custom module JSON")
-	provID := fs.String("provider", "", "query a single provider (codex, antigravity, gemini, claude)")
+	provID := fs.String("provider", "", "query a single provider (codex, antigravity, gemini, claude, copilot, openrouter)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}

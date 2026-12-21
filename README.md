@@ -1,6 +1,6 @@
 # ai-usage-tray
 
-A Wayland-first, cross-desktop Linux system tray daemon and CLI that tracks AI coding provider usage limits (Codex, Antigravity, Gemini, Claude) with zero Qt, GTK, or CGO dependencies.
+A Wayland-first, cross-desktop Linux system tray daemon and CLI that tracks AI coding provider usage limits (Codex, Antigravity, Gemini, Claude, Copilot, OpenRouter) with zero Qt, GTK, or CGO dependencies.
 
 ## Features
 
@@ -109,7 +109,7 @@ icon_theme = "auto"              # "auto", "light", "dark"
 autostart = false
 notifications = true
 notify_thresholds = [80, 95]
-enabled_providers = ["codex", "antigravity", "gemini", "claude"]
+enabled_providers = ["codex", "antigravity", "gemini", "claude", "copilot", "openrouter"]
 ```
 
 ## Providers & Auth Notes
@@ -118,6 +118,8 @@ enabled_providers = ["codex", "antigravity", "gemini", "claude"]
 - **Antigravity** (`agy usage --json`): Uses your installed `agy` CLI.
 - **Gemini** (`~/.gemini/oauth_creds.json`): Reads the existing access token without embedding Google's OAuth client secret. To enable automatic token refresh when expired, optionally set `AI_USAGE_TRAY_GEMINI_CLIENT_ID` and `AI_USAGE_TRAY_GEMINI_CLIENT_SECRET`; otherwise re-authenticate with the Gemini CLI or use the Antigravity (`agy`) provider.
 - **Claude** (`claude`): Queries Anthropic's OAuth usage API (`~/.claude/.credentials.json` → `GET /api/oauth/usage`) first for instant, zero-PTY results when a valid token is available; falls back cleanly to `claude auth status --json` and PTY `/status` scraping in a dedicated workdir (`~/.local/share/ai-usage-tray/claude-workdir`). Guards against Claude Code's `agents` view so stray background sessions are never spawned.
+- **Copilot** (`copilot`): Queries `GET https://api.github.com/copilot_internal/user` for monthly quota snapshots (`Premium`, `Chat`, `Completions`), automatically skipping unmetered or unlimited buckets. Token lookup order: `AI_USAGE_TRAY_COPILOT_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, `~/.config/github-copilot/{apps,hosts}.json`, then `gh auth token`.
+- **OpenRouter** (`openrouter`): Queries `GET https://openrouter.ai/api/v1/key` (plus best-effort `GET /api/v1/credits` when using an admin/management key). Key lookup order: `AI_USAGE_TRAY_OPENROUTER_API_KEY`, `OPENROUTER_API_KEY`, then `~/.config/ai-usage-tray/openrouter.key`.
 
 ## Autostart
 

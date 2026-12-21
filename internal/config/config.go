@@ -29,7 +29,7 @@ const (
 )
 
 // KnownProviders lists all supported provider IDs in canonical display order.
-var KnownProviders = []string{"codex", "antigravity", "gemini", "claude"}
+var KnownProviders = []string{"codex", "antigravity", "gemini", "claude", "copilot", "openrouter"}
 
 // DefaultNotifyThresholds lists default usage percentages that trigger desktop alerts.
 var DefaultNotifyThresholds = []int{80, 95}
