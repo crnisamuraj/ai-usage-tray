@@ -129,6 +129,12 @@ func TestParseAntigravityJSONErrors(t *testing.T) {
 	if _, err := parseAntigravityJSON([]byte(`{"command":{"data":{"groups":[]}}}`), now); err == nil {
 		t.Fatalf("expected error on empty groups")
 	}
+	if got := shortenAgyGroup("Custom Provider"); got != "Custom Provider" {
+		t.Fatalf("shortenAgyGroup raw fallback = %q", got)
+	}
+	if got := agyWindowLabel("Custom", "other", ""); got != "Custom" {
+		t.Fatalf("agyWindowLabel empty bucket name = %q", got)
+	}
 }
 
 func TestAntigravityRefreshEndToEnd(t *testing.T) {

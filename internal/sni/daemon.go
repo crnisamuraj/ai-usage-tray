@@ -91,6 +91,22 @@ func RunTray(ctx context.Context, version string, logger *slog.Logger) error {
 	}
 	defer func() { _ = conn.Close() }()
 
+	var sysConn *dbus.Conn
+	if sc, err := dbus.ConnectSystemBus(); err == nil {
+		sysConn = sc
+		defer func() { _ = sysConn.Close() }()
+	} else {
+		logger.Debug("system D-Bus unavailable; wake-from-sleep refresh disabled", "err", err)
+	}
+
+	return runTrayWithConns(ctx, conn, sysConn, version, logger, provider.All())
+}
+
+func runTrayWithConns(ctx context.Context, conn, sysConn *dbus.Conn, version string, logger *slog.Logger, allProvs []provider.Provider) error {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
 	if err := AcquireSingleInstance(conn); err != nil {
 		return err
 	}
@@ -113,7 +129,6 @@ func RunTray(ctx context.Context, version string, logger *slog.Logger) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	allProvs := provider.All()
 	provByID := make(map[string]provider.Provider, len(allProvs))
 	for _, p := range allProvs {
 		provByID[p.ID()] = p
@@ -177,13 +192,10 @@ func RunTray(ctx context.Context, version string, logger *slog.Logger) error {
 		return err
 	}
 
-	if sysConn, err := dbus.ConnectSystemBus(); err == nil {
-		defer func() { _ = sysConn.Close() }()
+	if sysConn != nil {
 		if err := WatchWakeFromSleep(runCtx, sysConn, 3*time.Second, d.triggerRefresh); err != nil {
 			logger.Debug("wake-from-sleep watcher disabled", "err", err)
 		}
-	} else {
-		logger.Debug("system D-Bus unavailable; wake-from-sleep refresh disabled", "err", err)
 	}
 
 	logger.Info("ai-usage-tray running", "version", version, "bus_name", d.item.BusName(), "portal_scheme", portalScheme)

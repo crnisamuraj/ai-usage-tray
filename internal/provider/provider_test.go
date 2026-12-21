@@ -147,4 +147,10 @@ func TestParseISO8601(t *testing.T) {
 	if _, ok := parseISO8601("2026-12-21T18:55:00.123456789Z"); !ok {
 		t.Fatalf("expected RFC3339Nano to parse")
 	}
+	if got := expandHome("~", "/tmp/h"); got != "/tmp/h" {
+		t.Fatalf("expandHome(~) = %q, want /tmp/h", got)
+	}
+	if got := expandHome("", "/tmp/h"); got != "" {
+		t.Fatalf("expandHome('') = %q, want empty", got)
+	}
 }

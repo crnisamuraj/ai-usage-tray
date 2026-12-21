@@ -513,3 +513,77 @@ func TestClaudeRefreshOAuth(t *testing.T) {
 		}
 	})
 }
+
+func TestClaudeWorkdirAndEdgeCases(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", xdg)
+	dir, err := claudeWorkdir()
+	if err != nil || dir != filepath.Join(xdg, "ai-usage-tray", "claude-workdir") {
+		t.Fatalf("claudeWorkdir(XDG) = (%q, %v)", dir, err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("claudeWorkdir perms = %v (err=%v), want 0700", info.Mode().Perm(), err)
+	}
+
+	home := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("HOME", home)
+	dir2, err := claudeWorkdir()
+	if err != nil || dir2 != filepath.Join(home, ".local", "share", "ai-usage-tray", "claude-workdir") {
+		t.Fatalf("claudeWorkdir(HOME) = (%q, %v)", dir2, err)
+	}
+
+	if c := NewClaude(); c.ID() != "claude" || c.Name() != "Claude" {
+		t.Fatalf("unexpected NewClaude: %s/%s", c.ID(), c.Name())
+	}
+	if _, ok := parseClaudeUsage("no metrics here", time.Now()); ok {
+		t.Fatal("expected parseClaudeUsage false when no match")
+	}
+	if dt := parseClaudeResetTime("", time.Now()); !dt.IsZero() {
+		t.Fatalf("expected zero time for empty reset, got %v", dt)
+	}
+	if dt := parseClaudeResetTime("Resets soon (UTC)", time.Now()); !dt.IsZero() {
+		t.Fatalf("expected zero time for unparseable reset, got %v", dt)
+	}
+
+	// OAuth edge cases: missing file, malformed JSON, empty token, HTTP 500, bad JSON body.
+	c := &Claude{credsPath: filepath.Join(t.TempDir(), "missing.json"), usageURL: "http://127.0.0.1:1", now: time.Now}
+	if _, handled, _ := c.fetchOAuthUsage(context.Background()); handled {
+		t.Fatal("expected unhandled for missing creds")
+	}
+	badJSON := filepath.Join(t.TempDir(), "bad.json")
+	_ = os.WriteFile(badJSON, []byte(`{bad`), 0o600)
+	c.credsPath = badJSON
+	if _, handled, _ := c.fetchOAuthUsage(context.Background()); handled {
+		t.Fatal("expected unhandled for malformed creds")
+	}
+	emptyTok := filepath.Join(t.TempDir(), "empty.json")
+	_ = os.WriteFile(emptyTok, []byte(`{"claudeAiOauth":{"accessToken":""}}`), 0o600)
+	c.credsPath = emptyTok
+	if _, handled, _ := c.fetchOAuthUsage(context.Background()); handled {
+		t.Fatal("expected unhandled for empty accessToken")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/500" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(`not-json`))
+	}))
+	defer srv.Close()
+
+	validCreds := filepath.Join(t.TempDir(), "ok.json")
+	_ = os.WriteFile(validCreds, []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok","expiresAt":%d}}`, time.Now().Add(time.Hour).UnixMilli())), 0o600)
+	c.credsPath = validCreds
+	c.httpClient = srv.Client()
+	c.usageURL = srv.URL + "/500"
+	if _, handled, _ := c.fetchOAuthUsage(context.Background()); handled {
+		t.Fatal("expected HTTP 500 to fall through")
+	}
+	c.usageURL = srv.URL + "/bad"
+	if _, handled, _ := c.fetchOAuthUsage(context.Background()); handled {
+		t.Fatal("expected invalid JSON body to fall through")
+	}
+}

@@ -311,5 +311,58 @@ func TestGeminiRefreshHappyPathAndTokenRefresh(t *testing.T) {
 		if _, err := gEmpty.Refresh(context.Background()); err == nil || !strings.Contains(err.Error(), "missing access_token") {
 			t.Fatalf("expected missing access_token error, got: %v", err)
 		}
+
+		credsBad := filepath.Join(t.TempDir(), "bad.json")
+		_ = os.WriteFile(credsBad, []byte(`{bad`), 0o600)
+		gBad := &Gemini{credsPath: credsBad, getenv: func(string) string { return "" }, now: time.Now}
+		if _, err := gBad.Refresh(context.Background()); err == nil {
+			t.Fatal("expected error for malformed credentials")
+		}
+	})
+
+	t.Run("http 500 and token refresh error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		credsValid := filepath.Join(t.TempDir(), "ok.json")
+		_ = os.WriteFile(credsValid, []byte(`{"access_token":"tok","expiry_date":`+jsonNum(now.Add(time.Hour).UnixMilli())+`}`), 0o600)
+		g500 := &Gemini{
+			httpClient:        srv.Client(),
+			credsPath:         credsValid,
+			loadCodeAssistURL: srv.URL + "/loadCodeAssist",
+			quotaURL:          srv.URL + "/retrieveUserQuota",
+			getenv:            func(string) string { return "" },
+			now:               func() time.Time { return now },
+		}
+		if _, err := g500.Refresh(context.Background()); err == nil || !strings.Contains(err.Error(), "500") {
+			t.Fatalf("expected HTTP 500 error, got: %v", err)
+		}
+
+		credsExp := filepath.Join(t.TempDir(), "exp.json")
+		_ = os.WriteFile(credsExp, []byte(`{"access_token":"tok","refresh_token":"rt","expiry_date":`+jsonNum(now.Add(-time.Hour).UnixMilli())+`}`), 0o600)
+		gRefErr := &Gemini{
+			httpClient: srv.Client(),
+			credsPath:  credsExp,
+			tokenURL:   srv.URL + "/token",
+			getenv: func(k string) string {
+				if k == envGeminiClientID {
+					return "cid"
+				}
+				if k == envGeminiClientSecret {
+					return "csec"
+				}
+				return ""
+			},
+			now: func() time.Time { return now },
+		}
+		if _, err := gRefErr.Refresh(context.Background()); err == nil || !strings.Contains(err.Error(), "400") {
+			t.Fatalf("expected token refresh HTTP 400 error, got: %v", err)
+		}
 	})
 }

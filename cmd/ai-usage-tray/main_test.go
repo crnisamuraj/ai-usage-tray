@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -217,5 +218,86 @@ func TestRunConfigAndAutostartCommands(t *testing.T) {
 	cfg, err = config.Load()
 	if err != nil || cfg.Autostart {
 		t.Fatalf("expected config.Autostart=false, got %+v (err=%v)", cfg, err)
+	}
+}
+
+func TestRunStatusModes(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	origOut := stdoutWriter
+	origAll := allProvidersFn
+	origByID := providerByIDFn
+	t.Cleanup(func() {
+		stdoutWriter = origOut
+		allProvidersFn = origAll
+		providerByIDFn = origByID
+	})
+
+	ts := time.Date(2026, 12, 21, 15, 0, 0, 0, time.UTC)
+	codex := stubProvider{
+		id:   "codex",
+		name: "Codex",
+		snap: provider.UsageSnapshot{
+			Timestamp: ts,
+			Limits:    []provider.UsageLimit{{Label: "Weekly", Used: 40, Total: 100, Unit: "%", ResetDescription: "Resets in 2d 0h"}},
+		},
+	}
+	gemini := stubProvider{id: "gemini", name: "Gemini", err: errors.New("expired")}
+
+	allProvidersFn = func() []provider.Provider { return []provider.Provider{codex, gemini} }
+	providerByIDFn = func(id string) (provider.Provider, bool) {
+		switch id {
+		case "codex":
+			return codex, true
+		case "gemini":
+			return gemini, true
+		default:
+			return nil, false
+		}
+	}
+
+	var buf bytes.Buffer
+	stdoutWriter = &buf
+	if code := run([]string{"status"}); code != 0 {
+		t.Fatalf("status text exit = %d, want 0", code)
+	}
+	if !strings.Contains(buf.String(), "Codex [active]") || !strings.Contains(buf.String(), "Gemini [error]") {
+		t.Fatalf("unexpected status text:\n%s", buf.String())
+	}
+
+	buf.Reset()
+	if code := run([]string{"status", "--json"}); code != 0 {
+		t.Fatalf("status --json exit = %d, want 0", code)
+	}
+	var arr []statusRecord
+	if err := json.Unmarshal(buf.Bytes(), &arr); err != nil || len(arr) != 2 {
+		t.Fatalf("expected 2-item JSON array, got err=%v body=%s", err, buf.String())
+	}
+
+	buf.Reset()
+	if code := run([]string{"status", "--provider", "codex", "--json"}); code != 0 {
+		t.Fatalf("status --provider codex --json exit = %d, want 0", code)
+	}
+	var single statusRecord
+	if err := json.Unmarshal(buf.Bytes(), &single); err != nil || single.ID != "codex" {
+		t.Fatalf("expected single codex JSON object, got err=%v body=%s", err, buf.String())
+	}
+
+	buf.Reset()
+	if code := run([]string{"status", "--waybar"}); code != 0 {
+		t.Fatalf("status --waybar exit = %d, want 0", code)
+	}
+	var wb waybarOutput
+	if err := json.Unmarshal(buf.Bytes(), &wb); err != nil || wb.Text != "40%" || wb.Class != "normal" {
+		t.Fatalf("unexpected waybar output: err=%v %+v", err, wb)
+	}
+
+	buf.Reset()
+	if code := run([]string{"status", "--provider", "codex", "--waybar"}); code != 0 {
+		t.Fatalf("status --provider codex --waybar exit = %d, want 0", code)
+	}
+
+	if code := run([]string{"tray", "--bad-flag"}); code != 2 {
+		t.Fatalf("tray --bad-flag exit = %d, want 2", code)
 	}
 }

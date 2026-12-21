@@ -194,3 +194,59 @@ func TestOpenRouterRefreshAndKeyDiscovery(t *testing.T) {
 		}
 	})
 }
+
+func TestNewOpenRouterAndEdgeCases(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	o := NewOpenRouter()
+	if o.ID() != "openrouter" || o.Name() != "OpenRouter" {
+		t.Fatalf("unexpected NewOpenRouter: %s/%s", o.ID(), o.Name())
+	}
+	wantKeyFile := filepath.Join(xdg, "ai-usage-tray", "openrouter.key")
+	if got := o.keyFilePath(); got != wantKeyFile {
+		t.Fatalf("keyFilePath = %q, want %q", got, wantKeyFile)
+	}
+
+	// Clamping >limit and <0 for both key and credits.
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	snap, err := parseOpenRouterUsage(
+		[]byte(`{"data":{"limit":10,"usage_monthly":25,"limit_reset":"monthly"}}`),
+		[]byte(`{"data":{"total_credits":5,"total_usage":99}}`),
+		now,
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if snap.Limits[0].Used != 10 || snap.Limits[1].Used != 5 {
+		t.Fatalf("expected clamped used values (10, 5), got %+v", snap.Limits)
+	}
+
+	snapZero, err := parseOpenRouterUsage(
+		[]byte(`{"data":{"limit":10,"limit_remaining":15,"limit_reset":"daily"}}`),
+		[]byte(`{"data":{"total_credits":5,"total_usage":-2}}`),
+		now,
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if snapZero.Limits[0].Used != 0 || snapZero.Limits[1].Used != 0 {
+		t.Fatalf("expected clamped 0 values, got %+v", snapZero.Limits)
+	}
+
+	// HTTP 500 error.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	o500 := &OpenRouter{
+		httpClient: srv.Client(),
+		keyURL:     srv.URL + "/key",
+		creditsURL: srv.URL + "/credits",
+		getenv:     func(string) string { return "sk-or-test" },
+		now:        func() time.Time { return now },
+	}
+	if _, err := o500.Refresh(context.Background()); err == nil || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("expected HTTP 500 error, got: %v", err)
+	}
+}

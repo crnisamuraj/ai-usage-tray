@@ -21,7 +21,12 @@ import (
 	"github.com/crnisamuraj/ai-usage-tray/internal/sni"
 )
 
-var version = "v0.1.0-dev"
+var (
+	version                  = "v0.1.0-dev"
+	stdoutWriter   io.Writer = os.Stdout
+	allProvidersFn           = provider.All
+	providerByIDFn           = provider.ByID
+)
 
 type statusRecord struct {
 	ID        string                `json:"id"`
@@ -62,7 +67,7 @@ func run(args []string) int {
 	case "autostart":
 		return runAutostart(args[1:])
 	case "version", "-v", "--version":
-		fmt.Printf("ai-usage-tray %s\n", version)
+		fmt.Fprintf(stdoutWriter, "ai-usage-tray %s\n", version)
 		return 0
 	case "help", "-h", "--help":
 		printUsage()
@@ -100,7 +105,7 @@ func runConfig(args []string) int {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
 		}
-		fmt.Println(p)
+		fmt.Fprintln(stdoutWriter, p)
 		return 0
 	}
 	fmt.Fprintln(os.Stderr, "usage: ai-usage-tray config path")
@@ -132,7 +137,7 @@ func runAutostart(args []string) int {
 			}
 		}
 		execPath, _ := config.ResolveExecPath(os.Getenv, os.Executable)
-		fmt.Printf("Autostart enabled: %s (exec: %s)\n", desktopPath, execPath)
+		fmt.Fprintf(stdoutWriter, "Autostart enabled: %s (exec: %s)\n", desktopPath, execPath)
 		return 0
 
 	case "disable":
@@ -147,14 +152,14 @@ func runAutostart(args []string) int {
 				fmt.Fprintf(os.Stderr, "warning: could not update config: %v\n", saveErr)
 			}
 		}
-		fmt.Printf("Autostart disabled: %s\n", desktopPath)
+		fmt.Fprintf(stdoutWriter, "Autostart disabled: %s\n", desktopPath)
 		return 0
 
 	case "status":
 		if config.IsAutostartEnabledAt(desktopPath) {
-			fmt.Printf("enabled (%s)\n", desktopPath)
+			fmt.Fprintf(stdoutWriter, "enabled (%s)\n", desktopPath)
 		} else {
-			fmt.Printf("disabled (%s)\n", desktopPath)
+			fmt.Fprintf(stdoutWriter, "disabled (%s)\n", desktopPath)
 		}
 		return 0
 
@@ -207,7 +212,7 @@ func runStatus(args []string) int {
 	var targets []provider.Provider
 	singleMode := strings.TrimSpace(*provID) != ""
 	if singleMode {
-		p, ok := provider.ByID(*provID)
+		p, ok := providerByIDFn(*provID)
 		if !ok {
 			fmt.Fprintf(os.Stderr, "error: unknown provider %q (expected one of: %s)\n", *provID, strings.Join(provider.Order, ", "))
 			return 2
@@ -215,13 +220,18 @@ func runStatus(args []string) int {
 		targets = []provider.Provider{p}
 	} else if *waybarOut {
 		targetID := cfg.SelectedProvider
-		p, ok := provider.ByID(targetID)
+		p, ok := providerByIDFn(targetID)
 		if !ok {
-			p = provider.NewCodex()
+			all := allProvidersFn()
+			if len(all) > 0 {
+				p = all[0]
+			}
 		}
-		targets = []provider.Provider{p}
+		if p != nil {
+			targets = []provider.Provider{p}
+		}
 	} else {
-		for _, p := range provider.All() {
+		for _, p := range allProvidersFn() {
 			if cfg.IsProviderEnabled(p.ID()) {
 				targets = append(targets, p)
 			}
@@ -236,14 +246,14 @@ func runStatus(args []string) int {
 		if len(records) > 0 {
 			rec = toWaybar(records[0])
 		}
-		enc := json.NewEncoder(os.Stdout)
+		enc := json.NewEncoder(stdoutWriter)
 		enc.SetEscapeHTML(false)
 		if err := enc.Encode(rec); err != nil {
 			fmt.Fprintf(os.Stderr, "error: encode waybar JSON: %v\n", err)
 			return 1
 		}
 	case *jsonOut:
-		enc := json.NewEncoder(os.Stdout)
+		enc := json.NewEncoder(stdoutWriter)
 		enc.SetIndent("", "  ")
 		enc.SetEscapeHTML(false)
 		var payload any = records
@@ -255,7 +265,7 @@ func runStatus(args []string) int {
 			return 1
 		}
 	default:
-		printStatusText(records)
+		writeStatusText(stdoutWriter, records)
 	}
 	return 0
 }

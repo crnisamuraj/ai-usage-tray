@@ -477,3 +477,105 @@ func TestWatchWakeFromSleepOverDBus(t *testing.T) {
 		t.Fatal("wake callback did not fire after PrepareForSleep(false)")
 	}
 }
+
+func TestRunTrayEndToEndOverDBus(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	addr := startPrivateDBus(t)
+	helperConn := dialPrivateBus(t, addr)
+	trayConn := dialPrivateBus(t, addr)
+	sysConn := dialPrivateBus(t, addr)
+	dupConn := dialPrivateBus(t, addr)
+	clientConn := dialPrivateBus(t, addr)
+
+	// Export fake StatusNotifierWatcher and fake portal Settings before starting tray.
+	watcher := &fakeWatcher{ch: make(chan string, 4)}
+	if err := helperConn.Export(watcher, dbus.ObjectPath(watcherPath), watcherIf); err != nil {
+		t.Fatalf("export fake watcher: %v", err)
+	}
+	if _, err := helperConn.RequestName(watcherDest, dbus.NameFlagDoNotQueue); err != nil {
+		t.Fatalf("request watcher name: %v", err)
+	}
+	portal := &fakePortalSettings{scheme: 2}
+	if err := helperConn.Export(portal, dbus.ObjectPath(portalPath), portalSettingsIf); err != nil {
+		t.Fatalf("export fake portal: %v", err)
+	}
+	if _, err := helperConn.RequestName(portalDest, dbus.NameFlagDoNotQueue); err != nil {
+		t.Fatalf("request portal name: %v", err)
+	}
+
+	stub := &stubTrayProvider{
+		id:   "codex",
+		name: "Codex",
+		fn: func(ctx context.Context) (provider.UsageSnapshot, error) {
+			return provider.UsageSnapshot{
+				Timestamp: time.Now(),
+				Limits:    []provider.UsageLimit{{Label: "Weekly", Used: 15, Total: 100, Unit: "%"}},
+			}, nil
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runTrayWithConns(ctx, trayConn, sysConn, "v0.3.1", slog.New(slog.NewTextHandler(io.Discard, nil)), []provider.Provider{stub})
+	}()
+
+	var itemBusName string
+	select {
+	case itemBusName = <-watcher.ch:
+	case <-time.After(3 * time.Second):
+		t.Fatal("RunTray did not register with StatusNotifierWatcher")
+	}
+
+	// Second instance must fail cleanly with ErrAlreadyRunning.
+	if err := runTrayWithConns(ctx, dupConn, nil, "v0.3.1", slog.New(slog.NewTextHandler(io.Discard, nil)), []provider.Provider{stub}); !errors.Is(err, ErrAlreadyRunning) {
+		t.Fatalf("second instance err = %v, want ErrAlreadyRunning", err)
+	}
+
+	// Poll DBusMenu GetLayout until stub snapshot renders, then click Quit.
+	menuObj := clientConn.Object(itemBusName, MenuObjectPath)
+	var quitID int32
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		var rev uint32
+		var layout LayoutItem
+		if err := menuObj.Call(MenuInterface+".GetLayout", 0, int32(0), int32(-1), []string{}).Store(&rev, &layout); err == nil {
+			var sawStat bool
+			for _, v := range layout.Children {
+				var child LayoutItem
+				if err := dbus.Store([]any{v.Value()}, &child); err != nil {
+					continue
+				}
+				lbl, _ := child.Properties["label"].Value().(string)
+				if strings.Contains(lbl, "Weekly: 15.0%") {
+					sawStat = true
+				}
+				if lbl == "Quit" {
+					quitID = child.ID
+				}
+			}
+			if sawStat && quitID != 0 {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if quitID == 0 {
+		t.Fatal("did not observe rendered Weekly: 15.0% and Quit item in DBusMenu")
+	}
+
+	if err := menuObj.Call(MenuInterface+".Event", 0, quitID, "clicked", dbus.MakeVariant(""), uint32(0)).Err; err != nil {
+		t.Fatalf("click Quit: %v", err)
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("runTrayWithConns exited with error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("runTrayWithConns did not shut down after Quit click")
+	}
+}

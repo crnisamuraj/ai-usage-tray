@@ -185,3 +185,37 @@ func TestCopilotRefreshAndTokenDiscovery(t *testing.T) {
 		}
 	})
 }
+
+func TestNewCopilotAndEdgeCases(t *testing.T) {
+	if c := NewCopilot(); c.ID() != "copilot" || c.Name() != "Copilot" {
+		t.Fatalf("unexpected NewCopilot: %s/%s", c.ID(), c.Name())
+	}
+
+	dir := t.TempDir()
+	// Fallback non-github.com host key and malformed file.
+	fallbackFile := filepath.Join(dir, "hosts.json")
+	_ = os.WriteFile(fallbackFile, []byte(`{"ghe.example.com":{"oauth_token":"tok-ghe"}}`), 0o600)
+	if got := readCopilotTokenFile(fallbackFile); got != "tok-ghe" {
+		t.Fatalf("readCopilotTokenFile fallback = %q, want tok-ghe", got)
+	}
+	badFile := filepath.Join(dir, "bad.json")
+	_ = os.WriteFile(badFile, []byte(`{bad`), 0o600)
+	if got := readCopilotTokenFile(badFile); got != "" {
+		t.Fatalf("expected empty token for malformed file, got %q", got)
+	}
+
+	// percent_remaining == 0 with positive entitlement & remaining uses fallback ratio.
+	raw := []byte(`{
+		"quota_snapshots": {
+			"chat": {"percent_remaining": 0, "entitlement": 200, "remaining": 50, "has_quota": true},
+			"completions": {"percent_remaining": 0, "entitlement": 0, "quota_remaining": 0}
+		}
+	}`)
+	snap, err := parseCopilotUserJSON(raw, time.Now())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(snap.Limits) != 1 || math.Abs(snap.Limits[0].Used-75.0) > 1e-6 {
+		t.Fatalf("expected Chat=75%% (skipping unmetered completions), got %+v", snap.Limits)
+	}
+}

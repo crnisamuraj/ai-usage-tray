@@ -32,6 +32,21 @@ func TestUnwrapUint32VariantAndResolveTheme(t *testing.T) {
 	if _, ok := unwrapUint32Variant("invalid"); ok {
 		t.Fatalf("expected false for string payload")
 	}
+	if got, ok := unwrapUint32Variant(int32(1)); !ok || got != 1 {
+		t.Fatalf("int32(1) unwrap = (%d, %v), want (1, true)", got, ok)
+	}
+	if _, ok := unwrapUint32Variant(int32(-1)); ok {
+		t.Fatalf("expected false for int32(-1)")
+	}
+	if got, ok := unwrapUint32Variant(uint64(2)); !ok || got != 2 {
+		t.Fatalf("uint64(2) unwrap = (%d, %v), want (2, true)", got, ok)
+	}
+	if got, ok := unwrapUint32Variant(int(1)); !ok || got != 1 {
+		t.Fatalf("int(1) unwrap = (%d, %v), want (1, true)", got, ok)
+	}
+	if _, ok := unwrapUint32Variant(int(-1)); ok {
+		t.Fatalf("expected false for int(-1)")
+	}
 
 	if got := ResolveTheme(config.ThemeAuto, 1); got != icon.ThemeDarkPanel {
 		t.Fatalf("auto+dark = %v, want ThemeDarkPanel", got)
@@ -661,5 +676,176 @@ func TestDaemonBackoffAndManualBypass(t *testing.T) {
 	d.refreshAll(context.Background(), false) // skipped!
 	if prov.calls.Load() != 4 {
 		t.Fatalf("expected 4 total calls (2 before + 2 consecutive errors, 3rd skipped), got %d", prov.calls.Load())
+	}
+
+	// Verify backoff cap at 30m.
+	if got := computeBackoffDelay("HTTP 429", 10); got != 30*time.Minute {
+		t.Fatalf("capped backoff = %v, want 30m", got)
+	}
+}
+
+func TestDaemonMenuStatesAndClickHandlers(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("APPIMAGE", "/opt/test.AppImage")
+
+	p1 := &stubTrayProvider{id: "codex", name: "Codex", fn: func(context.Context) (provider.UsageSnapshot, error) { return provider.UsageSnapshot{}, nil }}
+	p2 := &stubTrayProvider{id: "antigravity", name: "Antigravity", fn: func(context.Context) (provider.UsageSnapshot, error) { return provider.UsageSnapshot{}, nil }}
+	p3 := &stubTrayProvider{id: "gemini", name: "Gemini", fn: func(context.Context) (provider.UsageSnapshot, error) { return provider.UsageSnapshot{}, nil }}
+	p4 := &stubTrayProvider{id: "claude", name: "Claude", fn: func(context.Context) (provider.UsageSnapshot, error) { return provider.UsageSnapshot{}, nil }}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfgPath, err := config.ConfigPath()
+	if err != nil {
+		t.Fatalf("ConfigPath: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.EnabledProviders = []string{"codex", "antigravity", "gemini", "claude"}
+	if err := config.SaveTo(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveTo: %v", err)
+	}
+
+	d := &daemon{
+		version:         "v0.3.1",
+		logger:          slog.Default(),
+		cancel:          cancel,
+		allProvs:        []provider.Provider{p1, p2, p3, p4},
+		provByID:        map[string]provider.Provider{"codex": p1, "antigravity": p2, "gemini": p3, "claude": p4},
+		configPath:      cfgPath,
+		cfg:             cfg,
+		configMtime:     statMtime(cfgPath),
+		manualRefreshCh: make(chan struct{}, 1),
+		intervalResetCh: make(chan struct{}, 1),
+		results: map[string]ProviderResult{
+			// codex omitted -> loading state
+			"antigravity": {State: provider.StateError, Err: "missing cli"},
+			"gemini":      {HasData: true, State: provider.StateActive},
+			"claude": {
+				HasData: true,
+				State:   provider.StateStale,
+				Err:     "timeout",
+				Snapshot: provider.UsageSnapshot{
+					Timestamp: time.Now(),
+					Limits:    []provider.UsageLimit{{Label: "Session", Used: 40, Total: 100, Unit: "%"}},
+				},
+			},
+		},
+	}
+
+	findItem := func(items []MenuItemSpec, key string) (MenuItemSpec, bool) {
+		for _, it := range items {
+			if it.Key == key {
+				return it, true
+			}
+			for _, sub := range it.Children {
+				if sub.Key == key {
+					return sub, true
+				}
+				for _, leaf := range sub.Children {
+					if leaf.Key == key {
+						return leaf, true
+					}
+				}
+			}
+		}
+		return MenuItemSpec{}, false
+	}
+
+	menu := d.buildMenuItems(d.cfg, d.results)
+	for _, wantKey := range []string{"stat-codex-loading", "stat-antigravity-err", "stat-gemini-empty", "stat-claude-stale"} {
+		if _, ok := findItem(menu, wantKey); !ok {
+			t.Fatalf("expected menu item %q", wantKey)
+		}
+	}
+
+	// Click provider select, interval, provider toggle, theme, notifications, autostart, refresh-all, and quit.
+	for _, k := range []string{"prov-claude", "interval-10m", "toggle-prov-gemini", "theme-dark", "settings-notifications", "settings-autostart", "refresh-all", "quit"} {
+		it, ok := findItem(menu, k)
+		if !ok || it.OnClick == nil {
+			t.Fatalf("menu item %q missing or has nil OnClick", k)
+		}
+		it.OnClick()
+	}
+
+	if ctx.Err() == nil {
+		t.Fatal("expected Quit OnClick to cancel context")
+	}
+	reloaded, err := config.LoadFrom(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if reloaded.SelectedProvider != "claude" || reloaded.RefreshInterval != "10m" || reloaded.IconTheme != config.ThemeDark || reloaded.Notifications || !reloaded.Autostart || reloaded.IsProviderEnabled("gemini") {
+		t.Fatalf("unexpected config after click handlers: %+v", reloaded)
+	}
+}
+
+func TestDaemonLoopTickerAndReset(t *testing.T) {
+	var calls atomic.Int32
+	prov := &stubTrayProvider{
+		id:   "codex",
+		name: "Codex",
+		fn: func(ctx context.Context) (provider.UsageSnapshot, error) {
+			calls.Add(1)
+			return provider.UsageSnapshot{Timestamp: time.Now()}, nil
+		},
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.RefreshInterval = "20ms"
+	cfg.EnabledProviders = []string{"codex"}
+
+	d := &daemon{
+		version:         "v0.3.1",
+		logger:          slog.Default(),
+		allProvs:        []provider.Provider{prov},
+		provByID:        map[string]provider.Provider{"codex": prov},
+		cfg:             cfg,
+		results:         make(map[string]ProviderResult),
+		backoff:         make(map[string]providerBackoff),
+		manualRefreshCh: make(chan struct{}, 1),
+		intervalResetCh: make(chan struct{}, 1),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		d.loop(ctx)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for calls.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if calls.Load() < 2 {
+		cancel()
+		<-done
+		t.Fatalf("expected ticker to trigger >=2 refreshes, got %d", calls.Load())
+	}
+
+	// Switch to manual and confirm triggerIntervalReset + triggerRefresh still work.
+	d.mu.Lock()
+	d.cfg.RefreshInterval = config.IntervalManual
+	d.mu.Unlock()
+	d.triggerIntervalReset()
+	before := calls.Load()
+	d.triggerRefresh()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for calls.Load() <= before && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if calls.Load() <= before {
+		cancel()
+		<-done
+		t.Fatal("expected manual triggerRefresh to run after switching to manual")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("loop did not exit on context cancel")
 	}
 }
